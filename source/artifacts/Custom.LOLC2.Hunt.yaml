@@ -1,0 +1,79 @@
+name: Custom.LOLC2.Hunt
+description: |
+  LOLC2-Hunt endpoint scanner. Distributes lolc2-hunt.exe via Velociraptor Tools
+  and collects NDJSON findings from stdout.
+  Advanced timeline/process flags use built-in defaults unless you extend the VQL argv list.
+author: Team Pan Pan — Singapore Institute of Technology
+type: CLIENT
+
+required_permissions:
+  - EXECVE
+
+parameters:
+  - name: Profile
+    default: standard
+    type: choices
+    choices:
+      - quick
+      - standard
+      - deep
+  - name: ProcessRegex
+    default: ".*"
+    type: regex
+  - name: IncludeBrowsers
+    default: Y
+    type: bool
+  - name: ScanAll
+    default: N
+    type: bool
+  - name: ETWDuration
+    default: "600"
+    type: int
+  - name: RunID
+    default: ""
+    type: str
+  - name: CollectTimeline
+    default: Y
+    type: bool
+
+tools:
+  - name: LOLC2HuntWindows
+    serve_locally: true
+
+sources:
+  - name: Hunt
+    query: |
+      LET RunID <= if(condition=RunID="", then=uuid(), else=RunID)
+      LET IncludeBrowsers <= if(condition=IncludeBrowsers="Y", then="true", else="false")
+      LET ScanAll <= if(condition=ScanAll="Y", then="true", else="false")
+      LET CollectTimeline <= if(condition=CollectTimeline="Y", then="true", else="false")
+
+      LET bin <= SELECT OSPath, Size
+        FROM Artifact.Generic.Utils.FetchBinary(ToolName="LOLC2HuntWindows")
+
+      LET exec_result <= if(
+        condition=bin.OSPath,
+        then={
+          SELECT Stdout, Stderr, ReturnCode, OSPath
+          FROM execve(
+            argv=Array(
+              bin.OSPath[0],
+              "hunt",
+              "--profile", Profile,
+              "--process-regex", ProcessRegex,
+              "--include-browsers", IncludeBrowsers,
+              "--scan-all", ScanAll,
+              "--etw-duration", format(format="%d", args=ETWDuration),
+              "--format", "ndjson",
+              "--run-id", RunID,
+              "--collect-timeline", CollectTimeline
+            ),
+            length=10000000
+          )
+        },
+        else={
+          SELECT "tool fetch failed" AS Error FROM scope()
+        }
+      )
+
+      SELECT * FROM exec_result

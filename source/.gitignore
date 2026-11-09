@@ -1,0 +1,10 @@
+/release/lolc2-hunt.exe
+/build/
+/.idea/
+*.exe
+!lab/samples/.gitkeep
+lab/gitc2-bundle/
+lab/gitc2-*.jsonl
+lab/gitc2-*.stderr
+lab/gitc2-*.tmp
+lab/*-token*.tmp

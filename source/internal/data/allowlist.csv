@@ -1,0 +1,6 @@
+process_name,path_prefix,note
+Discord.exe,C:\Program Files\Discord,signed client
+Telegram.exe,C:\Program Files\WindowsApps,store client
+chrome.exe,C:\Program Files\Google\Chrome,browser baseline
+msedge.exe,C:\Program Files (x86)\Microsoft\Edge,browser baseline
+firefox.exe,C:\Program Files\Mozilla Firefox,browser baseline
