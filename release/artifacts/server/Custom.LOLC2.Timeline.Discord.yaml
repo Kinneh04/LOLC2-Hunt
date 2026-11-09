@@ -1,0 +1,54 @@
+name: Custom.LOLC2.Timeline.Discord
+description: |
+  Server-side Discord guild message timeline for LOLC2 investigations.
+  Run on the Velociraptor server or analyst workstation — not on endpoints.
+  Requires a bot token file on the server (never ship tokens to clients).
+
+type: SERVER
+
+parameters:
+  - name: GuildId
+    default: ""
+    type: str
+  - name: TokenFile
+    default: ""
+    type: str
+  - name: RunID
+    default: ""
+    type: str
+
+tools:
+  - name: LOLC2HuntWindows
+    serve_locally: true
+
+sources:
+  - name: DiscordTimeline
+    query: |
+      LET RunID <= if(condition=RunID="", then=uuid(), else=RunID)
+
+      LET bin <= SELECT OSPath, Size
+        FROM Artifact.Generic.Utils.FetchBinary(ToolName="LOLC2HuntWindows")
+
+      LET exec_result <= if(
+        condition=bin.OSPath,
+        then={
+          SELECT Stdout, Stderr, ReturnCode, OSPath
+          FROM execve(
+            argv=Array(
+              bin.OSPath[0],
+              "timeline",
+              "--provider", "discord",
+              "--guild-id", GuildId,
+              "--token-file", TokenFile,
+              "--format", "ndjson",
+              "--run-id", RunID
+            ),
+            length=10000000
+          )
+        },
+        else={
+          SELECT "tool fetch failed" AS Error FROM scope()
+        }
+      )
+
+      SELECT * FROM exec_result
