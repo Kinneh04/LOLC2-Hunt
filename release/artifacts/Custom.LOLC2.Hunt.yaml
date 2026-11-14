@@ -1,16 +1,33 @@
 name: Custom.LOLC2.Hunt
 description: |
-  LOLC2-Hunt endpoint scanner. Distributes lolc2-hunt.exe via Velociraptor Tools
-  and collects NDJSON findings from stdout.
-  Advanced timeline/process flags use built-in defaults unless you extend the VQL argv list.
-author: Team Pan Pan — Singapore Institute of Technology
+  LOLC2-Hunt endpoint scanner for living-off-the-trusted-service C2 (Telegram,
+  Discord, GitHub) on Windows.
+
+  Velociraptor ships lolc2-hunt.exe as the managed tool `LOLC2HuntWindows`, runs
+  it with an argument array (no shell), and turns its NDJSON output into typed
+  rows. Every row has a `RecordType`:
+
+  * `credential_finding` - masked credential, owning process, memory context
+  * `command_timeline`   - operator commands recovered locally (no API calls)
+  * `run_summary`        - counts, skipped capabilities, partial failures
+  * `process_exit`       - exe exit code and stderr (always present)
+  * `error`              - the tool could not be fetched or started
+
+  Raw tokens are never emitted: only a masked value and a SHA-256 digest.
+  Setup: import this artifact, then upload lolc2-hunt.exe in Tool Setup
+  (tool name LOLC2HuntWindows). The client must allow EXECVE.
+
+author: Team Pan Pan - Singapore Institute of Technology
 type: CLIENT
+
+precondition: SELECT OS FROM info() WHERE OS = "windows"
 
 required_permissions:
   - EXECVE
 
 parameters:
   - name: Profile
+    description: quick = static files only; standard = + process memory; deep = + ETW (ETW not implemented yet).
     default: standard
     type: choices
     choices:
@@ -18,23 +35,36 @@ parameters:
       - standard
       - deep
   - name: ProcessRegex
+    description: Only consider processes whose name/path matches.
     default: ".*"
     type: regex
   - name: IncludeBrowsers
     default: Y
     type: bool
   - name: ScanAll
+    description: Scan every process instead of the narrowed target list (slow).
     default: N
     type: bool
+  - name: ScanPaths
+    description: Extra files/directories to static-scan, comma separated.
+    default: ""
   - name: ETWDuration
+    description: Seconds of ETW observation (deep profile only).
     default: "600"
     type: int
-  - name: RunID
-    default: ""
-    type: str
   - name: CollectTimeline
+    description: Recover operator commands from local files and implant memory. Makes no network calls.
     default: Y
     type: bool
+  - name: TimelinePlatform
+    description: Label for timeline rows (telegram is detected automatically).
+    default: unknown
+  - name: TimelineProcessRegex
+    description: Processes to memory-scan for commands. Empty = built-in interpreter/packer regex, which will NOT match a PyInstaller exe by name; set it to the implant's name.
+    default: ""
+  - name: RunID
+    description: Correlation id. Empty generates one.
+    default: ""
 
 tools:
   - name: LOLC2HuntWindows
@@ -43,37 +73,104 @@ tools:
 sources:
   - name: Hunt
     query: |
-      LET RunID <= if(condition=RunID="", then=uuid(), else=RunID)
-      LET IncludeBrowsers <= if(condition=IncludeBrowsers="Y", then="true", else="false")
-      LET ScanAll <= if(condition=ScanAll="Y", then="true", else="false")
-      LET CollectTimeline <= if(condition=CollectTimeline="Y", then="true", else="false")
+      LET Bool(x) = if(
+        condition=format(format="%v", args=x) =~ "^(?i:y|yes|true|1)$",
+        then="true", else="false")
 
-      LET bin <= SELECT OSPath, Size
+      LET Run_ID <= if(condition=RunID, then=RunID, else=uuid())
+
+      LET Bin <= SELECT OSPath
         FROM Artifact.Generic.Utils.FetchBinary(ToolName="LOLC2HuntWindows")
 
-      LET exec_result <= if(
-        condition=bin.OSPath,
-        then={
-          SELECT Stdout, Stderr, ReturnCode, OSPath
-          FROM execve(
-            argv=Array(
-              bin.OSPath[0],
-              "hunt",
-              "--profile", Profile,
-              "--process-regex", ProcessRegex,
-              "--include-browsers", IncludeBrowsers,
-              "--scan-all", ScanAll,
-              "--etw-duration", format(format="%d", args=ETWDuration),
-              "--format", "ndjson",
-              "--run-id", RunID,
-              "--collect-timeline", CollectTimeline
-            ),
-            length=10000000
-          )
-        },
-        else={
-          SELECT "tool fetch failed" AS Error FROM scope()
-        }
-      )
+      // First element is the exe; every parameter is its own argv entry (no shell).
+      // Go bool flags only accept --flag=value (a separate "true" ends flag parsing).
+      // Empty --scan-path / --timeline-process-regex mean "not set" to the exe.
+      LET Argv <= (Bin[0].OSPath, "hunt",
+          "--profile", Profile,
+          "--process-regex", ProcessRegex,
+          "--include-browsers=" + Bool(x=IncludeBrowsers),
+          "--scan-all=" + Bool(x=ScanAll),
+          "--etw-duration", format(format="%v", args=ETWDuration),
+          "--format", "ndjson",
+          "--run-id", Run_ID,
+          "--collect-timeline=" + Bool(x=CollectTimeline),
+          "--timeline-platform", TimelinePlatform,
+          "--scan-path", ScanPaths,
+          "--timeline-process-regex", TimelineProcessRegex)
 
-      SELECT * FROM exec_result
+      // Materialised once: re-using a lazy LET would run the scanner again.
+      LET Run <= if(condition=Bin[0].OSPath,
+        then={ SELECT * FROM execve(argv=Argv, length=50000000) },
+        else=Bin)
+
+      LET Json <= SELECT * FROM foreach(row=Run, query={
+        SELECT * FROM foreach(row=split(string=Stdout, sep="\n"), query={
+          SELECT parse_json(data=_value) AS J
+          FROM scope() WHERE _value =~ '^\s*\{'
+        })
+      })
+
+      SELECT * FROM chain(
+        findings={
+          SELECT J.record_type AS RecordType,
+                 J.host AS Host,
+                 J.run_id AS RunID,
+                 J.credential.platform AS Platform,
+                 J.credential.cred_type AS CredType,
+                 J.credential.state AS CredState,
+                 J.credential.masked_value AS MaskedValue,
+                 J.credential.sha256 AS TokenSHA256,
+                 J.credential.rule_name AS Rule,
+                 J.process.pid AS PID,
+                 J.process.name AS ProcessName,
+                 J.process.path AS ProcessPath,
+                 J.process.command_line AS CommandLine,
+                 J.process.signer_status AS Signer,
+                 J.memory.region_type AS RegionType,
+                 J.memory.protection AS Protection,
+                 J.memory.unbacked AS Unbacked,
+                 J.network.remote_domain AS RemoteDomain,
+                 J.signals AS Signals,
+                 J.credential.related_context AS RelatedContext
+          FROM Json WHERE J.record_type = "credential_finding"
+        },
+        timeline={
+          SELECT J.record_type AS RecordType,
+                 J.host AS Host,
+                 J.run_id AS RunID,
+                 J.platform AS Platform,
+                 J.timestamp_utc AS Timestamp,
+                 J.direction AS Direction,
+                 J.parsed_command AS ParsedCommand,
+                 J.content_masked AS ContentMasked,
+                 J.content_sha256 AS ContentSHA256,
+                 J.source AS Source,
+                 J.evidence_path AS EvidencePath,
+                 J.process_name AS ProcessName
+          FROM Json WHERE J.record_type = "command_timeline"
+        },
+        summary={
+          SELECT J.record_type AS RecordType,
+                 J.host AS Host,
+                 J.run_id AS RunID,
+                 J.profile AS Profile,
+                 J.processes_scanned AS ProcessesScanned,
+                 J.findings_count AS Findings,
+                 J.timeline_count AS TimelineRows,
+                 J.partial_failure AS PartialFailure,
+                 J.skipped_capabilities AS Skipped,
+                 J.errors AS Errors,
+                 J.duration_ms AS DurationMs
+          FROM Json WHERE J.record_type = "run_summary"
+        },
+        exit={
+          SELECT "process_exit" AS RecordType,
+                 ReturnCode,
+                 join(array=Run.Stderr, sep="") AS Stderr
+          FROM Run WHERE Complete
+        },
+        error={
+          SELECT "error" AS RecordType,
+                 "LOLC2HuntWindows tool not available: upload it in Tool Setup" AS Error
+          FROM scope() WHERE NOT Bin[0].OSPath
+        })

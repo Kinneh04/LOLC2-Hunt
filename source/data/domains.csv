@@ -1,10 +1,6 @@
-platform,domain,pattern
-telegram,api.telegram.org,exact
-discord,discord.com,exact
-discord,discordapp.com,exact
-discord,cdn.discordapp.com,exact
-discord,discord.gg,suffix
-github,api.github.com,exact
-github,raw.githubusercontent.com,exact
-github,gist.githubusercontent.com,exact
-github,objects.githubusercontent.com,exact
+domain,category,notes
+discord.com,chat_c2,Discord REST and gateway endpoints
+discordapp.com,chat_c2,Legacy Discord hostnames
+telegram.org,chat_c2,Telegram API references
+api.github.com,git_c2,GitHub REST API
+github.com,git_c2,GitHub web and git operations

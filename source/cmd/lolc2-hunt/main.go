@@ -4,39 +4,31 @@ import (
 	"fmt"
 	"os"
 
-	"lolc2-hunt/internal/cli"
-	"lolc2-hunt/internal/hunt"
-	"lolc2-hunt/internal/timeline"
-	"lolc2-hunt/internal/version"
+	"cleanroom/lolc2-hunt/internal/cli"
 )
 
 func main() {
-	os.Exit(run(os.Args[1:]))
-}
-
-func run(args []string) int {
-	cmd, opts, timelineOpts, err := cli.Parse(args)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err.Error())
-		cli.PrintUsage(os.Stderr)
-		return 2
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, cli.Usage())
+		os.Exit(2)
 	}
-
+	cmd := os.Args[1]
 	switch cmd {
-	case cli.CommandHelp:
-		cli.PrintUsage(os.Stdout)
-		return 0
-	case cli.CommandVersion:
-		fmt.Println(version.String())
-		return 0
-	case cli.CommandSelfTest:
-		return hunt.SelfTest()
-	case cli.CommandHunt:
-		return hunt.Run(opts)
-	case cli.CommandTimeline:
-		return timeline.RunServer(timelineOpts)
+	case "help", "-h", "--help":
+		fmt.Print(cli.Usage())
+		os.Exit(0)
+	case "version", "-v", "--version":
+		fmt.Println(cli.Version)
+		os.Exit(0)
+	case "self-test":
+		os.Exit(cli.RunSelfTest())
+	case "hunt":
+		os.Exit(cli.RunHunt(os.Args[2:]))
+	case "timeline":
+		os.Exit(cli.RunTimeline(os.Args[2:]))
 	default:
-		cli.PrintUsage(os.Stderr)
-		return 2
+		fmt.Fprintf(os.Stderr, "unknown command %q\n", cmd)
+		fmt.Fprint(os.Stderr, cli.Usage())
+		os.Exit(2)
 	}
 }

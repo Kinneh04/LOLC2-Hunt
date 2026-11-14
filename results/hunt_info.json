@@ -1,0 +1,195 @@
+{
+ "hunt_id": "H.DBRSA0DMTFKEA",
+ "version": "1794622883037041200",
+ "create_time": "1794622721699712",
+ "creator": "admin",
+ "start_time": "1794622730789596",
+ "expires": "1795227486991000",
+ "hunt_description": "test",
+ "start_request": {
+  "creator": "admin",
+  "flow_id": "F.DBRSA0DMTFKEA.H",
+  "artifacts": [
+   "Custom.LOLC2.Hunt"
+  ],
+  "specs": [
+   {
+    "artifact": "Custom.LOLC2.Hunt",
+    "parameters": {}
+   }
+  ],
+  "max_upload_bytes": "1073741824",
+  "compiled_collector_args": [
+   {
+    "query_id": "1",
+    "total_queries": "1",
+    "precondition": "LET IncludeBrowsers <= get(field='IncludeBrowsers') = TRUE OR get(field='IncludeBrowsers') =~ '^(Y|TRUE|YES|OK)$' \n\nLET ScanAll <= get(field='ScanAll') = TRUE OR get(field='ScanAll') =~ '^(Y|TRUE|YES|OK)$' \n\nLET ETWDuration <= int(int=ETWDuration)\n\nLET CollectTimeline <= get(field='CollectTimeline') = TRUE OR get(field='CollectTimeline') =~ '^(Y|TRUE|YES|OK)$' SELECT OS FROM info() WHERE OS = \"windows\"",
+    "env": [
+     {
+      "key": "Profile",
+      "value": "standard"
+     },
+     {
+      "key": "ProcessRegex",
+      "value": ".*"
+     },
+     {
+      "key": "IncludeBrowsers",
+      "value": "Y"
+     },
+     {
+      "key": "ScanAll",
+      "value": "N"
+     },
+     {
+      "key": "ScanPaths"
+     },
+     {
+      "key": "ETWDuration",
+      "value": "600"
+     },
+     {
+      "key": "CollectTimeline",
+      "value": "Y"
+     },
+     {
+      "key": "TimelinePlatform",
+      "value": "unknown"
+     },
+     {
+      "key": "TimelineProcessRegex"
+     },
+     {
+      "key": "RunID"
+     },
+     {
+      "key": "Tool_LOLC2HuntWindows_HASH",
+      "value": "5a53c95b2c0903658ae89d0e6cecca907a383b6344bb056b16df25a23d0927e3"
+     },
+     {
+      "key": "Tool_LOLC2HuntWindows_FILENAME",
+      "value": "lolc2-hunt.exe"
+     },
+     {
+      "key": "Tool_LOLC2HuntWindows_VERSION"
+     },
+     {
+      "key": "Tool_LOLC2HuntWindows_URL",
+      "value": "https://localhost:8000/public/e20c3827beed847db823198954c793234678ae29cf6a62ab4cca7d7949b427fd"
+     },
+     {
+      "key": "Tool_LOLC2HuntWindows_URLs",
+      "value": "[\"https://localhost:8000/public/e20c3827beed847db823198954c793234678ae29cf6a62ab4cca7d7949b427fd\"]"
+     }
+    ],
+    "Query": [
+     {
+      "VQL": "LET IncludeBrowsers <= get(field='IncludeBrowsers') = TRUE OR get(field='IncludeBrowsers') =~ '^(Y|TRUE|YES|OK)$'"
+     },
+     {
+      "VQL": "LET ScanAll <= get(field='ScanAll') = TRUE OR get(field='ScanAll') =~ '^(Y|TRUE|YES|OK)$'"
+     },
+     {
+      "VQL": "LET ETWDuration <= int(int=ETWDuration)"
+     },
+     {
+      "VQL": "LET CollectTimeline <= get(field='CollectTimeline') = TRUE OR get(field='CollectTimeline') =~ '^(Y|TRUE|YES|OK)$'"
+     },
+     {
+      "VQL": "LET Bool(x) = if(condition=format(format=\"%v\", args=x) =~ \"^(?i:y|yes|true|1)$\", then=\"true\", else=\"false\")"
+     },
+     {
+      "VQL": "LET Run_ID <= if(condition=RunID, then=RunID, else=uuid())"
+     },
+     {
+      "VQL": "LET Bin <= SELECT OSPath FROM Artifact.Generic.Utils.FetchBinary(ToolName=\"LOLC2HuntWindows\")"
+     },
+     {
+      "VQL": "LET Argv <= (Bin[0].OSPath, \"hunt\", \"--profile\", Profile, \"--process-regex\", ProcessRegex, \"--include-browsers=\" + Bool(x=IncludeBrowsers), \"--scan-all=\" + Bool(x=ScanAll), \"--etw-duration\", format(format=\"%v\", args=ETWDuration), \"--format\", \"ndjson\", \"--run-id\", Run_ID, \"--collect-timeline=\" + Bool(x=CollectTimeline), \"--timeline-platform\", TimelinePlatform, \"--scan-path\", ScanPaths, \"--timeline-process-regex\", TimelineProcessRegex)"
+     },
+     {
+      "VQL": "LET Run <= if(condition=Bin[0].OSPath, then={ SELECT * FROM execve(argv=Argv, length=50000000) }, else=Bin)"
+     },
+     {
+      "VQL": "LET Json <= SELECT * FROM foreach(row=Run, query={ SELECT * FROM foreach(row=split(string=Stdout, sep=\"\\n\"), query={ SELECT parse_json(data=_value) AS J FROM scope() WHERE _value =~ '^\\s*\\{' }) })"
+     },
+     {
+      "Name": "Custom.LOLC2.Hunt/Hunt",
+      "VQL": "SELECT * FROM chain(findings={ SELECT J.record_type AS RecordType, J.host AS Host, J.run_id AS RunID, J.credential.platform AS Platform, J.credential.cred_type AS CredType, J.credential.state AS CredState, J.credential.masked_value AS MaskedValue, J.credential.sha256 AS TokenSHA256, J.credential.rule_name AS Rule, J.process.pid AS PID, J.process.name AS ProcessName, J.process.path AS ProcessPath, J.process.command_line AS CommandLine, J.process.signer_status AS Signer, J.memory.region_type AS RegionType, J.memory.protection AS Protection, J.memory.unbacked AS Unbacked, J.network.remote_domain AS RemoteDomain, J.signals AS Signals, J.credential.related_context AS RelatedContext FROM Json WHERE J.record_type = \"credential_finding\" }, timeline={ SELECT J.record_type AS RecordType, J.host AS Host, J.run_id AS RunID, J.platform AS Platform, J.timestamp_utc AS Timestamp, J.direction AS Direction, J.parsed_command AS ParsedCommand, J.content_masked AS ContentMasked, J.content_sha256 AS ContentSHA256, J.source AS Source, J.evidence_path AS EvidencePath, J.process_name AS ProcessName FROM Json WHERE J.record_type = \"command_timeline\" }, summary={ SELECT J.record_type AS RecordType, J.host AS Host, J.run_id AS RunID, J.profile AS Profile, J.processes_scanned AS ProcessesScanned, J.findings_count AS Findings, J.timeline_count AS TimelineRows, J.partial_failure AS PartialFailure, J.skipped_capabilities AS Skipped, J.errors AS Errors, J.duration_ms AS DurationMs FROM Json WHERE J.record_type = \"run_summary\" }, exit={ SELECT \"process_exit\" AS RecordType, ReturnCode, join(array=Run.Stderr, sep=\"\") AS Stderr FROM Run WHERE Complete }, error={ SELECT \"error\" AS RecordType, \"LOLC2HuntWindows tool not available: upload it in Tool Setup\" AS Error FROM scope() WHERE NOT Bin[0].OSPath })"
+     }
+    ],
+    "max_row": "1000",
+    "artifacts": [
+     {
+      "name": "Generic.Utils.FetchBinary",
+      "parameters": [
+       {
+        "name": "ToolName",
+        "default": "Autorun_amd64"
+       },
+       {
+        "name": "IsExecutable",
+        "default": "Y",
+        "type": "bool"
+       },
+       {
+        "name": "SleepDuration",
+        "default": "20",
+        "type": "int"
+       },
+       {
+        "name": "ToolInfo",
+        "type": "hidden"
+       },
+       {
+        "name": "TemporaryOnly",
+        "type": "bool"
+       },
+       {
+        "name": "IgnoreErrors",
+        "type": "bool"
+       }
+      ],
+      "type": "client",
+      "sources": [
+       {
+        "queries": [
+         "LET S = scope()",
+         "LET HASH_MAX_SIZE <= S.HASH_MAX_SIZE || 1000000000",
+         "LET ParseUrls(Url) = parse_json_array(data=Url || '[]')",
+         "LET args <= dict(ToolHash=get(field=\"Tool_\" + ToolName + \"_HASH\"), ToolFilename=get(field=\"Tool_\" + ToolName + \"_FILENAME\"), ToolURL=get(field=\"Tool_\" + ToolName + \"_URL\"), ToolURLs=ParseUrls(Url=get(field=\"Tool_\" + ToolName + \"_URLs\")))",
+         "LET _ <= if(condition=NOT args.ToolFilename, then=log(level=\"ERROR\", message=\"Tool %v not configured by the server. Did you define it as an artifact tool? %v\", args=[ToolName, args]))",
+         "LET TempDir <= tempdir(remove_last=TRUE)",
+         "LET binpath <= if(condition=TemporaryOnly, then=TempDir, else=dirname(path=TempDir))",
+         "LET ToolPath <= path_join(components=[binpath, args.ToolFilename || \"Unknown\"])",
+         "LET download_multiple = SELECT * FROM if(condition=args.ToolURLs  AND version(plugin=\"http_client\") > 2  AND log(message=\"URLs for %v are at %v. The tool has a hash of %v\", args=[args.ToolFilename, args.ToolURLs, args.ToolHash])  AND args.ToolHash, then={ SELECT hash(path=Content) AS Hash, args.ToolFilename AS Name, \"Downloaded\" AS DownloadStatus, copy(filename=Content, dest=ToolPath, permissions=if(condition=IsExecutable, then=\"x\")) AS OSPath FROM http_client(url=args.ToolURLs, tempfile_extension=\".tmp\") WHERE log(message=format(format=\"downloaded hash of %v: %v, expected %v\", args=[Content, Hash.SHA256, args.ToolHash]))  AND Hash.SHA256 = args.ToolHash })",
+         "LET download_single = SELECT * FROM if(condition=log(message=\"URL for \" + args.ToolFilename + \" is at \" + args.ToolURL + \" and has hash of \" + args.ToolHash)  AND args.ToolHash  AND args.ToolURL, then={ SELECT hash(path=Content) AS Hash, args.ToolFilename AS Name, \"Downloaded\" AS DownloadStatus, copy(filename=Content, dest=ToolPath, permissions=if(condition=IsExecutable, then=\"x\")) AS OSPath FROM http_client(url=args.ToolURL, tempfile_extension=\".tmp\") WHERE log(message=format(format=\"downloaded hash of %v: %v, expected %v\", args=[Content, Hash.SHA256, args.ToolHash]))  AND Hash.SHA256 = args.ToolHash }, else={ SELECT * FROM scope() WHERE NOT log(level=\"ERROR\", message=\"No valid setup - is tool \" + ToolName + \" configured in the server inventory?\") })",
+         "LET existing = SELECT OSPath, hash(path=OSPath) AS Hash, Name, \"Cached\" AS DownloadStatus FROM stat(filename=ToolPath) WHERE log(message=format(format=\"Local hash of %v: %v, expected %v\", args=[OSPath, Hash.SHA256, args.ToolHash]))  AND Hash.SHA256 = args.ToolHash",
+         "SELECT *, OSPath AS FullPath FROM switch(b=existing, c={ SELECT rand(range=SleepDuration) AS timeout FROM scope() WHERE args  AND args.ToolURL  AND log(message=format(format='Sleeping %v Seconds', args=[timeout]))  AND sleep(time=timeout)  AND FALSE }, d=download_multiple, e=download_single, f={ SELECT * FROM scope() WHERE if(condition=NOT IgnoreErrors, then=log(message=\"tool %v not available!\", level=\"ERROR\", args=ToolName))  AND FALSE })"
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "condition": {},
+ "stats": {
+  "total_clients_scheduled": "1",
+  "total_clients_with_results": "1",
+  "total_collected_rows": "122",
+  "total_finished_clients": "1",
+  "available_downloads": {}
+ },
+ "artifacts": [
+  "Custom.LOLC2.Hunt"
+ ],
+ "artifact_sources": [
+  "Custom.LOLC2.Hunt/Hunt"
+ ],
+ "state": "RUNNING",
+ "org_ids": [
+  "root"
+ ]
+}

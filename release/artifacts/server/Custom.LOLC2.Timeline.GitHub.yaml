@@ -7,6 +7,9 @@ description: |
 
 type: SERVER
 
+required_permissions:
+  - EXECVE
+
 parameters:
   - name: TokenFile
     default: ""
@@ -31,7 +34,7 @@ tools:
 sources:
   - name: GitHubTimeline
     query: |
-      LET RunID <= if(condition=RunID="", then=uuid(), else=RunID)
+      LET RunID <= if(condition=RunID, then=RunID, else=uuid())
 
       LET bin <= SELECT OSPath, Size
         FROM Artifact.Generic.Utils.FetchBinary(ToolName="LOLC2HuntWindows")
@@ -41,7 +44,7 @@ sources:
         then={
           SELECT Stdout, Stderr, ReturnCode, OSPath
           FROM execve(
-            argv=Array(
+            argv=(
               bin.OSPath[0],
               "timeline",
               "--provider", "github",

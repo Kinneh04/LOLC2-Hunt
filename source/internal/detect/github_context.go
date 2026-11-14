@@ -6,60 +6,59 @@ import (
 )
 
 var (
-	githubURLRepo     = regexp.MustCompile(`(?i)github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)`)
-	githubAPIRepo     = regexp.MustCompile(`(?i)api\.github\.com/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)`)
-	githubOwnerAssign = regexp.MustCompile(`(?is)owner\s*=\s*["']([A-Za-z0-9_.-]+)["']`)
-	githubRepoAssign  = regexp.MustCompile(`(?is)repo\s*=\s*["']([A-Za-z0-9_.-]+)["']`)
+	ghURLRepo   = regexp.MustCompile(`(?i)github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)`)
+	ghAPIRepo   = regexp.MustCompile(`(?i)api\.github\.com/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)`)
+	ghOwnerLit  = regexp.MustCompile(`(?i)\bowner\s*=\s*["']([A-Za-z0-9_.-]+)["']`)
+	ghRepoLit   = regexp.MustCompile(`(?i)\brepo\s*=\s*["']([A-Za-z0-9_.-]+)["']`)
 )
 
-const githubHintWindow = 8192
-
-// GitHubRepoHintsNearby scans a window around a PAT match for owner/repo strings (implant-specific or generic).
-func GitHubRepoHintsNearby(data []byte, matchOffset int) []string {
-	if len(data) == 0 {
-		return nil
-	}
-	start := matchOffset - githubHintWindow/2
+func GitHubRelatedContext(data []byte, offset int) []string {
+	start := offset - 4096
 	if start < 0 {
 		start = 0
 	}
-	end := matchOffset + githubHintWindow/2
+	end := offset + 4096
 	if end > len(data) {
 		end = len(data)
 	}
-	win := string(data[start:end])
+	window := string(data[start:end])
 	seen := map[string]struct{}{}
 	var out []string
-	add := func(owner, repo string) {
-		owner = strings.TrimSpace(owner)
-		repo = strings.Trim(strings.TrimSpace(repo), "/.")
-		if owner == "" || repo == "" {
+	add := func(o, r string) {
+		if o == "" || r == "" {
 			return
 		}
-		if strings.EqualFold(repo, "git") || strings.EqualFold(owner, "api") {
+		key := o + "/" + r
+		if _, ok := seen[key]; ok {
 			return
 		}
-		full := owner + "/" + repo
-		if _, ok := seen[full]; ok {
-			return
-		}
-		seen[full] = struct{}{}
-		out = append(out, full)
+		seen[key] = struct{}{}
+		out = append(out, key)
 	}
-	for _, m := range githubURLRepo.FindAllStringSubmatch(win, 16) {
-		if len(m) >= 3 {
-			add(m[1], m[2])
-		}
+	for _, m := range ghURLRepo.FindAllStringSubmatch(window, -1) {
+		add(m[1], m[2])
 	}
-	for _, m := range githubAPIRepo.FindAllStringSubmatch(win, 16) {
-		if len(m) >= 3 {
-			add(m[1], m[2])
-		}
+	for _, m := range ghAPIRepo.FindAllStringSubmatch(window, -1) {
+		add(m[1], m[2])
 	}
-	owners := githubOwnerAssign.FindAllStringSubmatch(win, 4)
-	repos := githubRepoAssign.FindAllStringSubmatch(win, 4)
+	owners := ghOwnerLit.FindAllStringSubmatch(window, -1)
+	repos := ghRepoLit.FindAllStringSubmatch(window, -1)
 	if len(owners) > 0 && len(repos) > 0 {
-		add(owners[0][1], repos[0][1])
+		add(owners[len(owners)-1][1], repos[len(repos)-1][1])
 	}
 	return out
+}
+
+func FindGitHubPATOffset(data []byte) int {
+	s := string(data)
+	idx := strings.Index(s, "github_pat_")
+	if idx >= 0 {
+		return idx
+	}
+	for _, p := range []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"} {
+		if i := strings.Index(s, p); i >= 0 {
+			return i
+		}
+	}
+	return -1
 }

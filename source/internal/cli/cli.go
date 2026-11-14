@@ -1,296 +1,261 @@
 package cli
 
 import (
-	"errors"
-	"flag"
+	"encoding/json"
 	"fmt"
-	"io"
 	"os"
-	"regexp"
+	"strconv"
 	"strings"
 	"time"
+
+	"cleanroom/lolc2-hunt/internal/detect"
+	"cleanroom/lolc2-hunt/internal/hunt"
+	"cleanroom/lolc2-hunt/internal/output"
+	"cleanroom/lolc2-hunt/internal/timeline"
 )
 
-type Command string
+const Version = "0.1.1-cleanroom"
 
-const (
-	CommandHelp     Command = "help"
-	CommandVersion  Command = "version"
-	CommandSelfTest Command = "self-test"
-	CommandHunt     Command = "hunt"
-	CommandTimeline Command = "timeline"
-)
+func Usage() string {
+	return `lolc2-hunt — LOLC2 endpoint hunt and server timeline
 
-type HuntOptions struct {
-	Profile         string
-	ProcessRegex    string
-	IncludeBrowsers bool
-	ScanAll         bool
-	ETWDurationSec  int
-	BurstScans      int
-	DumpRegion      bool
-	Format          string
-	RunID           string
-	ScanPaths       []string
-	ScanPathOnly      bool
-	CollectTimeline   bool
-	// TimelineProcessRegex filters processes for timeline memory extraction (--collect-timeline).
-	// Empty means use the built-in generic regex in internal/timeline.
-	TimelineProcessRegex string
-	// TimelineStagingPaths, when non-empty, replaces default Cerberos-style staging file paths.
-	TimelineStagingPaths []string
-	// TimelineMemoryOnly skips reading local staging files; only process memory is scanned.
-	TimelineMemoryOnly bool
-	// TimelinePlatform is the platform label on command_timeline records (e.g. discord, telegram, unknown).
-	TimelinePlatform string
-	MaxRuntime        time.Duration
+Usage:
+  lolc2-hunt help
+  lolc2-hunt version
+  lolc2-hunt self-test
+  lolc2-hunt hunt --mode credentials-only|credentials-and-timeline [options]
+  lolc2-hunt timeline --provider auto --token-file <path> --findings-file <path> [options]
+
+Hunt options:
+  --run-id <id>           correlate NDJSON rows (required)
+  --format ndjson         output format (only ndjson supported)
+  --profile quick|standard|deep
+  --scan-path-only        skip live process/memory enumeration
+  --scan-path <file>      static file to scan (repeatable)
+  --process-regex <re>    limit memory scan to matching processes
+  --wait-for-process-sec <n>  wait for process-regex match before memory scan
+  --memory-sample-sec <n>     repeat memory scans for n seconds (intermittent creds)
+  --memory-sample-interval-sec <n>  pause between passes (default 2)
+  --memory-include-browser-hosts    also scan Discord client + browsers (noisy)
+  --no-module-scan                  skip loaded-module placement/signature heuristics
+  --module-scan-only                skip process memory (fast module/signature pass)
+  --module-recent-hours <n>         flag modules modified within n hours (default 168)
+
+Timeline options:
+  --token-file <path>     bot token or GitHub PAT (required)
+  --findings-file <path>  hunt export for provider auto
+  --guild-id <snowflake>  Discord guild override
+  --bundle-root <dir>     local GitHub API bundle (offline parse)
+  --github-repo owner/repo
+  --github-issue <n>      issue number for GitHub C2 comments (default: auto)
+
+Environment:
+  LOLC2_HUNT_TIMELINE_STAGING, LOLC2_HUNT_TIMELINE_PROCESS_REGEX,
+  LOLC2_HUNT_MEMORY_SAMPLE_SEC, LOLC2_HUNT_BUNDLE_ROOT, LOLC2_HUNT_GITHUB_MAX_REPOS
+
+Exit codes: 0 success, 1 fatal error, 2 usage error
+`
 }
 
-type TimelineOptions struct {
-	// Provider selects server-side API: discord (default) or github.
-	Provider string
-
-	// Discord
-	GuildID     string
-	TokenFile   string
-	MaxMessages int
-
-	// GitHub (full forensic bundle: API + git mirror; timeline derived from saved JSON)
-	GitHubRepo            string // OWNER/REPO
-	GitHubOutputDir       string // bundle root (required for provider=github)
-	GitHubIssues          string // optional comma-separated issue numbers; limits per-issue API detail only
-	GitHubMaxIssues       int    // cap issues listed (0 = unlimited)
-	GitHubMaxComments     int    // cap comments per issue when listing (0 = unlimited)
-	GitHubMaxCommitPages  int    // commit history pages to save
-	GitHubSkipClone       bool   // API-only (no git mirror)
-	GitHubOperatorLogin   string // optional; if set, classifies comment author as operator vs implant
-	GitHubFindingsFile    string // optional NDJSON from endpoint hunt (related_context)
-
-	Format string
-	RunID  string
-}
-
-func DefaultHuntOptions() HuntOptions {
-	return HuntOptions{
-		Profile:         "standard",
-		ProcessRegex:    ".*",
-		IncludeBrowsers: true,
-		ScanAll:         false,
-		ETWDurationSec:  600,
-		BurstScans:      5,
-		DumpRegion:      false,
-		Format:          "ndjson",
-		RunID:           "",
-		CollectTimeline: true,
-		TimelinePlatform: "unknown",
-		MaxRuntime:      30 * time.Minute,
+func RunSelfTest() int {
+	buf := []byte("https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789012345678901234567890123456789012345678901234")
+	matches := detect.ScanAll(buf, nil)
+	if len(matches) == 0 {
+		fmt.Fprintln(os.Stderr, "self-test: no rules matched synthetic webhook")
+		return 1
 	}
+	fmt.Fprintf(os.Stderr, "self-test: loaded rules, %d synthetic match(es)\n", len(matches))
+	return 0
 }
 
-func DefaultTimelineOptions() TimelineOptions {
-	return TimelineOptions{
-		Provider:          "discord",
-		MaxMessages:       50,
-		GitHubMaxIssues:      0,
-		GitHubMaxComments:    0,
-		GitHubMaxCommitPages: 50,
-		Format:               "ndjson",
-	}
+func emit(w *json.Encoder, v any) {
+	_ = w.Encode(v)
 }
 
-func Parse(args []string) (Command, HuntOptions, TimelineOptions, error) {
-	opts := DefaultHuntOptions()
-	timelineOpts := DefaultTimelineOptions()
-	if len(args) == 0 {
-		return "", opts, timelineOpts, errors.New("no command specified; use help")
-	}
-
-	switch strings.ToLower(args[0]) {
-	case "help", "-h", "--help":
-		return CommandHelp, opts, timelineOpts, nil
-	case "version", "-v", "--version":
-		return CommandVersion, opts, timelineOpts, nil
-	case "self-test":
-		return CommandSelfTest, opts, timelineOpts, nil
-	case "hunt":
-		fs := flag.NewFlagSet("hunt", flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
-		fs.StringVar(&opts.Profile, "profile", opts.Profile, "quick | standard | deep")
-		fs.StringVar(&opts.ProcessRegex, "process-regex", opts.ProcessRegex, "process name/path filter (regex)")
-		includeBrowsers := opts.IncludeBrowsers
-		fs.BoolVar(&includeBrowsers, "include-browsers", includeBrowsers, "include browser processes")
-		scanAll := opts.ScanAll
-		fs.BoolVar(&scanAll, "scan-all", scanAll, "scan all eligible processes")
-		fs.IntVar(&opts.ETWDurationSec, "etw-duration", opts.ETWDurationSec, "ETW observation window (seconds)")
-		fs.IntVar(&opts.BurstScans, "burst-scans", opts.BurstScans, "burst memory scans after trigger")
-		dumpRegion := opts.DumpRegion
-		fs.BoolVar(&dumpRegion, "dump-region", dumpRegion, "save matched memory regions (lab only)")
-		fs.StringVar(&opts.Format, "format", opts.Format, "output format (ndjson)")
-		fs.StringVar(&opts.RunID, "run-id", opts.RunID, "Velociraptor collection run id")
-		var scanPaths string
-		fs.StringVar(&scanPaths, "scan-path", "", "additional file or directory to static-scan (comma-separated)")
-		fs.BoolVar(&opts.ScanPathOnly, "scan-path-only", false, "skip process enumeration; only --scan-path targets")
-		collectTimeline := opts.CollectTimeline
-		fs.BoolVar(&collectTimeline, "collect-timeline", collectTimeline, "local stealth command-history (artifacts + implant memory; no APIs)")
-		fs.StringVar(&opts.TimelineProcessRegex, "timeline-process-regex", opts.TimelineProcessRegex, "regex for processes to scan for timeline memory (empty: built-in generic)")
-		var timelineStaging string
-		fs.StringVar(&timelineStaging, "timeline-staging", "", "comma-separated staging file paths (non-empty replaces built-in default list)")
-		timelineMemoryOnly := opts.TimelineMemoryOnly
-		fs.BoolVar(&timelineMemoryOnly, "timeline-memory-only", timelineMemoryOnly, "timeline: skip local staging files; memory only")
-		fs.StringVar(&opts.TimelinePlatform, "timeline-platform", opts.TimelinePlatform, "platform label on command_timeline rows (e.g. discord, telegram)")
-		if err := fs.Parse(args[1:]); err != nil {
-			return "", opts, timelineOpts, err
-		}
-		opts.CollectTimeline = collectTimeline
-		opts.TimelineMemoryOnly = timelineMemoryOnly
-		if timelineStaging != "" {
-			for _, p := range strings.Split(timelineStaging, ",") {
-				p = strings.TrimSpace(p)
-				if p != "" {
-					opts.TimelineStagingPaths = append(opts.TimelineStagingPaths, p)
-				}
+func RunHunt(args []string) int {
+	fs := make(map[string][]string)
+	var positional []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "--") {
+			key := strings.TrimPrefix(a, "--")
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
+				fs[key] = append(fs[key], args[i+1])
+				i++
+			} else {
+				fs[key] = append(fs[key], "true")
 			}
+		} else {
+			positional = append(positional, a)
 		}
-		opts.IncludeBrowsers = includeBrowsers
-		opts.ScanAll = scanAll
-		opts.DumpRegion = dumpRegion
-		if scanPaths != "" {
-			for _, p := range strings.Split(scanPaths, ",") {
-				p = strings.TrimSpace(p)
-				if p != "" {
-					opts.ScanPaths = append(opts.ScanPaths, p)
-				}
-			}
-		}
-		if err := validateHunt(opts); err != nil {
-			return "", opts, timelineOpts, err
-		}
-		return CommandHunt, opts, timelineOpts, nil
-	case "timeline":
-		fs := flag.NewFlagSet("timeline", flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
-		fs.StringVar(&timelineOpts.Provider, "provider", timelineOpts.Provider, "discord | github (server-side API)")
-		fs.StringVar(&timelineOpts.GuildID, "guild-id", "", "Discord guild (server) ID (provider=discord)")
-		fs.StringVar(&timelineOpts.TokenFile, "token-file", "", "Path to token file: Discord bot or GitHub PAT (analyst/server only)")
-		fs.IntVar(&timelineOpts.MaxMessages, "max-messages", timelineOpts.MaxMessages, "Discord: max messages per channel")
-		fs.StringVar(&timelineOpts.GitHubRepo, "github-repo", "", "GitHub OWNER/REPO (provider=github)")
-		fs.StringVar(&timelineOpts.GitHubOutputDir, "github-output-dir", "", "Forensic bundle directory: API JSON + git mirror (required for github)")
-		fs.StringVar(&timelineOpts.GitHubIssues, "github-issues", "", "Comma-separated issue numbers; limits per-issue API detail only")
-		fs.IntVar(&timelineOpts.GitHubMaxIssues, "github-max-issues", timelineOpts.GitHubMaxIssues, "Max issues listed (0 = unlimited)")
-		fs.IntVar(&timelineOpts.GitHubMaxComments, "github-max-comments", timelineOpts.GitHubMaxComments, "Max comments per issue (0 = unlimited)")
-		fs.IntVar(&timelineOpts.GitHubMaxCommitPages, "github-max-commit-pages", timelineOpts.GitHubMaxCommitPages, "Commit history pages to save (100 commits/page)")
-		githubSkipClone := timelineOpts.GitHubSkipClone
-		fs.BoolVar(&githubSkipClone, "github-skip-clone", githubSkipClone, "Skip git mirror clone (API-only bundle)")
-		fs.StringVar(&timelineOpts.GitHubOperatorLogin, "github-operator-login", "", "GitHub username treated as operator (optional)")
-		fs.StringVar(&timelineOpts.GitHubFindingsFile, "findings-file", "", "Endpoint hunt NDJSON (auto repo hints from related_context)")
-		fs.StringVar(&timelineOpts.Format, "format", timelineOpts.Format, "ndjson")
-		fs.StringVar(&timelineOpts.RunID, "run-id", "", "Correlation id")
-		if err := fs.Parse(args[1:]); err != nil {
-			return "", opts, timelineOpts, err
-		}
-		timelineOpts.GitHubSkipClone = githubSkipClone
-		if err := validateTimeline(timelineOpts); err != nil {
-			return "", opts, timelineOpts, err
-		}
-		return CommandTimeline, opts, timelineOpts, nil
-	default:
-		return "", opts, timelineOpts, fmt.Errorf("unknown command %q", args[0])
 	}
-}
+	_ = positional
 
-func validateHunt(o HuntOptions) error {
-	switch o.Profile {
-	case "quick", "standard", "deep":
-	default:
-		return fmt.Errorf("invalid --profile %q", o.Profile)
+	mode := first(fs, "mode")
+	if mode == "" {
+		fmt.Fprintln(os.Stderr, "hunt requires --mode")
+		return 2
 	}
-	if o.Format != "ndjson" {
-		return fmt.Errorf("unsupported --format %q (only ndjson)", o.Format)
+	runID := first(fs, "run-id")
+	if runID == "" {
+		fmt.Fprintln(os.Stderr, "hunt requires --run-id")
+		return 2
 	}
-	if o.ETWDurationSec < 0 {
-		return fmt.Errorf("--etw-duration must be >= 0")
-	}
-	if o.BurstScans < 0 {
-		return fmt.Errorf("--burst-scans must be >= 0")
-	}
-	if _, err := compileRegex(o.ProcessRegex); err != nil {
-		return fmt.Errorf("invalid --process-regex: %w", err)
-	}
-	if o.TimelineProcessRegex != "" {
-		if _, err := regexp.Compile(o.TimelineProcessRegex); err != nil {
-			return fmt.Errorf("invalid --timeline-process-regex: %w", err)
-		}
-	}
-	return nil
-}
 
-func validateTimeline(t TimelineOptions) error {
-	if strings.TrimSpace(t.TokenFile) == "" {
-		return errors.New("timeline requires --token-file")
+	start := time.Now()
+	waitSec := 0
+	if w := first(fs, "wait-for-process-sec"); w != "" {
+		waitSec, _ = strconv.Atoi(w)
 	}
-	p := strings.ToLower(strings.TrimSpace(t.Provider))
-	if p == "" {
-		p = "discord"
+	memSec := 0
+	if v := first(fs, "memory-sample-sec"); v != "" {
+		memSec, _ = strconv.Atoi(v)
 	}
-	switch p {
-	case "discord":
-		if strings.TrimSpace(t.GuildID) == "" {
-			return errors.New("timeline provider discord requires --guild-id")
-		}
-	case "github":
-		if repo := strings.TrimSpace(t.GitHubRepo); repo != "" && strings.Count(repo, "/") != 1 {
-			return errors.New("--github-repo must be OWNER/REPO when set")
-		}
-	default:
-		return fmt.Errorf("unknown --provider %q (discord or github)", t.Provider)
+	memInterval := 0
+	if v := first(fs, "memory-sample-interval-sec"); v != "" {
+		memInterval, _ = strconv.Atoi(v)
 	}
-	return nil
-}
+	modRecent := 0
+	if v := first(fs, "module-recent-hours"); v != "" {
+		modRecent, _ = strconv.Atoi(v)
+	}
+	opts := hunt.Options{
+		Mode:                      mode,
+		RunID:                     runID,
+		Profile:                   first(fs, "profile"),
+		ScanPathOnly:              has(fs, "scan-path-only"),
+		ScanPaths:                 fs["scan-path"],
+		ProcessRegex:              first(fs, "process-regex"),
+		WaitForProcessSec:         waitSec,
+		MemorySampleSec:           memSec,
+		MemorySampleIntervalSec:   memInterval,
+		MemoryIncludeBrowserHosts: has(fs, "memory-include-browser-hosts"),
+		ScanLoadedModules:         !has(fs, "no-module-scan"),
+		ModuleScanOnly:            has(fs, "module-scan-only"),
+		ModuleRecentHours:         modRecent,
+	}
+	if opts.ProcessRegex == "" {
+		opts.ProcessRegex = os.Getenv("LOLC2_HUNT_TIMELINE_PROCESS_REGEX")
+	}
 
-func PrintUsage(w io.Writer) {
-	fmt.Fprintln(w, "lolc2-hunt — LOLC2 endpoint scanner for Velociraptor")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  lolc2-hunt.exe hunt [options]")
-	fmt.Fprintln(w, "  lolc2-hunt.exe timeline --provider discord --guild-id ID --token-file PATH")
-	fmt.Fprintln(w, "  lolc2-hunt.exe timeline --provider github --github-repo O/R --token-file PATH [--run-id ID]")
-	fmt.Fprintln(w, "  lolc2-hunt.exe version")
-	fmt.Fprintln(w, "  lolc2-hunt.exe self-test")
-	fmt.Fprintln(w, "  lolc2-hunt.exe help")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Hunt options:")
-	fmt.Fprintln(w, "  --profile quick|standard|deep   (default: standard)")
-	fmt.Fprintln(w, "  --process-regex REGEX           (default: .*)")
-	fmt.Fprintln(w, "  --include-browsers true|false   (default: true)")
-	fmt.Fprintln(w, "  --scan-all true|false           (default: false)")
-	fmt.Fprintln(w, "  --etw-duration SECONDS          (default: 600)")
-	fmt.Fprintln(w, "  --burst-scans N                 (default: 5)")
-	fmt.Fprintln(w, "  --dump-region true|false        (default: false)")
-	fmt.Fprintln(w, "  --format ndjson                 (default: ndjson)")
-	fmt.Fprintln(w, "  --run-id ID                     Velociraptor run correlation")
-	fmt.Fprintln(w, "  --scan-path PATH                Extra file/dir static scan (comma-separated)")
-	fmt.Fprintln(w, "  --collect-timeline true|false   Local command timeline (default: true; no APIs)")
-	fmt.Fprintln(w, "  --timeline-process-regex R      Processes for timeline memory scan (empty: generic default)")
-	fmt.Fprintln(w, "  --timeline-staging PATHS        Comma-separated staging files (replaces built-in defaults)")
-	fmt.Fprintln(w, "  --timeline-memory-only          Timeline from process memory only (no staging files)")
-	fmt.Fprintln(w, "  --timeline-platform NAME        Label for command_timeline.platform (default: unknown)")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Velociraptor artifacts pass a small parameter set; other flags are lab-only defaults.")
-	fmt.Fprintln(w, "stdout: NDJSON findings only. stderr: diagnostics.")
-}
-
-func compileRegex(pattern string) (interface{}, error) {
-	// validated in hunt package; avoid importing regexp here twice
-	if pattern == "" {
-		return nil, errors.New("empty pattern")
-	}
-	return pattern, nil
-}
-
-func Hostname() string {
-	h, err := os.Hostname()
+	res, err := hunt.Run(opts)
+	enc := json.NewEncoder(os.Stdout)
 	if err != nil {
-		return "unknown"
+		fmt.Fprintln(os.Stderr, err.Error())
+		return 2
 	}
-	return h
+
+	for _, f := range res.Findings {
+		emit(enc, f)
+	}
+	for _, m := range res.ModuleFindings {
+		emit(enc, m)
+	}
+	for _, t := range res.Timeline {
+		emit(enc, t)
+	}
+
+	summary := output.RunSummary{
+		SchemaVersion:  output.SchemaVersion,
+		RecordType:     "run_summary",
+		RunID:          runID,
+		Profile:        hunt.ProfileLabel(opts.Profile),
+		ProcessesScanned: res.Procs,
+		FindingsCount:       len(res.Findings),
+		ModuleFindingsCount: len(res.ModuleFindings),
+		TimelineCount:  len(res.Timeline),
+		PartialFailure: len(res.Errors) > 0,
+		Errors:         res.Errors,
+		DurationMS:     time.Since(start).Milliseconds(),
+	}
+	emit(enc, summary)
+
+	if len(res.Errors) > 0 && len(res.Findings) == 0 && len(res.ModuleFindings) == 0 && len(res.Timeline) == 0 {
+		return 1
+	}
+	return 0
+}
+
+func RunTimeline(args []string) int {
+	fs := parseFlags(args)
+	if !has(fs, "token-file") {
+		fmt.Fprintln(os.Stderr, "timeline requires --token-file")
+		return 2
+	}
+	runID := first(fs, "run-id")
+	if runID == "" {
+		runID = "timeline"
+	}
+	ghIssue := 0
+	if v := first(fs, "github-issue"); v != "" {
+		ghIssue, _ = strconv.Atoi(v)
+	}
+	start := time.Now()
+	opts := timeline.Options{
+		Provider:     first(fs, "provider"),
+		TokenFile:    first(fs, "token-file"),
+		FindingsFile: first(fs, "findings-file"),
+		GuildID:      first(fs, "guild-id"),
+		RunID:        runID,
+		BundleRoot:   first(fs, "bundle-root"),
+		GitHubRepo:   first(fs, "github-repo"),
+		GitHubIssue:  ghIssue,
+	}
+	res, err := timeline.RunTimeline(opts)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		if strings.Contains(err.Error(), "required") {
+			return 2
+		}
+		return 1
+	}
+	enc := json.NewEncoder(os.Stdout)
+	for _, t := range res.Timeline {
+		emit(enc, t)
+	}
+	summary := output.RunSummary{
+		SchemaVersion:      output.SchemaVersion,
+		RecordType:         "run_summary",
+		RunID:              runID,
+		Profile:            "timeline:" + res.Provider,
+		TimelineCount:      len(res.Timeline),
+		PartialFailure:     len(res.Errors) > 0 || len(res.Timeline) == 0,
+		Errors:             res.Errors,
+		DurationMS:         time.Since(start).Milliseconds(),
+		ArtifactBundlePath: res.BundlePath,
+	}
+	emit(enc, summary)
+	if len(res.Timeline) == 0 {
+		return 1
+	}
+	return 0
+}
+
+func parseFlags(args []string) map[string][]string {
+	fs := make(map[string][]string)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "--") {
+			key := strings.TrimPrefix(a, "--")
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
+				fs[key] = append(fs[key], args[i+1])
+				i++
+			} else {
+				fs[key] = append(fs[key], "true")
+			}
+		}
+	}
+	return fs
+}
+
+func first(m map[string][]string, k string) string {
+	if v := m[k]; len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
+
+func has(m map[string][]string, k string) bool {
+	_, ok := m[k]
+	return ok
 }

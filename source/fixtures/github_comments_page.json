@@ -1,0 +1,14 @@
+[
+  {
+    "id": 9001,
+    "user": { "login": "operator_account" },
+    "body": "cmd whoami",
+    "created_at": "2026-01-01T12:00:00Z"
+  },
+  {
+    "id": 9002,
+    "user": { "login": "bot_account" },
+    "body": "```\nDESKTOP-LAB\\analyst\n```",
+    "created_at": "2026-01-01T12:00:05Z"
+  }
+]

@@ -3,22 +3,21 @@ package detect
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 )
 
-func Digest(raw string) string {
-	sum := sha256.Sum256([]byte(raw))
+func SHA256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
 }
 
-func MaskToken(raw string) string {
-	if len(raw) <= 8 {
+func MaskSecret(s string) string {
+	if len(s) <= 8 {
 		return "****"
 	}
-	prefix := raw[:4]
-	suffixLen := 4
-	if len(raw) < 12 {
-		suffixLen = len(raw) - 4
-	}
-	suffix := raw[len(raw)-suffixLen:]
-	return prefix + "..." + suffix
+	return s[:4] + "..." + s[len(s)-4:]
+}
+
+func DedupeKey(sha string, procPath string) string {
+	return sha + "\x00" + strings.ToLower(procPath)
 }

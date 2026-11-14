@@ -5,232 +5,310 @@ package hunt
 import (
 	"fmt"
 	"os"
+	"regexp"
+	"strings"
 	"time"
+	"unsafe"
 
-	"lolc2-hunt/internal/cli"
-	"lolc2-hunt/internal/collect"
-	"lolc2-hunt/internal/correlate"
-	"lolc2-hunt/internal/data"
-	"lolc2-hunt/internal/detect"
-	"lolc2-hunt/internal/output"
-	"lolc2-hunt/internal/timeline"
+	"cleanroom/lolc2-hunt/internal/output"
+	"cleanroom/lolc2-hunt/internal/timeline"
+	"golang.org/x/sys/windows"
 )
 
-func runPlatform(host string, opts cli.HuntOptions, start time.Time) int {
-	w := output.NewWriter(os.Stdout)
-	var errs []string
-	var skipped []string
-	partial := false
-	findings := 0
-	timelineCount := 0
-	seen := make(map[string]struct{})
+type Options struct {
+	Mode                    string
+	RunID                   string
+	Profile                 string
+	ScanPathOnly            bool
+	ScanPaths               []string
+	ProcessRegex               string
+	WaitForProcessSec            int
+	MemorySampleSec              int
+	MemorySampleIntervalSec      int
+	MemoryIncludeBrowserHosts    bool
+	ScanLoadedModules            bool
+	ModuleScanOnly               bool
+	ModuleRecentHours            int
+	CollectLocalTL               bool
+}
 
-	var targets []collect.Process
-	var procs []collect.Process
-	platformDNS := ""
+type Result struct {
+	Findings       []output.CredentialFinding
+	ModuleFindings []output.ModuleFinding
+	Timeline       []output.CommandTimeline
+	Errors         []string
+	Procs          int
+}
 
-	if opts.ScanPathOnly {
-		if len(opts.ScanPaths) == 0 {
-			fmt.Fprintln(os.Stderr, "scan-path-only requires --scan-path")
-			writeSummary(w, host, opts, 0, 0, 0, true, []string{"scan-path-only without scan-path"}, nil, start)
-			return 2
-		}
-		fmt.Fprintln(os.Stderr, "scan-path-only: skipping process enumeration")
-	} else {
-		var err error
-		procs, err = collect.ListProcesses(opts.ProcessRegex)
+func hostname() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return "unknown"
+	}
+	return h
+}
+
+func scanStaticFile(runID, path string) ([]output.CredentialFinding, error) {
+	data, err := ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	src := ScanSource{
+		Path:   path,
+		Name:   "scan-path",
+		State:  "static_file",
+		Signal: []string{"static_file"},
+	}
+	return FindingsFromBytes(runID, hostname(), src, data), nil
+}
+
+func readProcessMemory(pid uint32, maxBytes int) ([]byte, error) {
+	h, err := openProcessForMemory(pid)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(h)
+	var m windows.MemoryBasicInformation
+	addr := uintptr(0)
+	var buf []byte
+	for len(buf) < maxBytes {
+		err := windows.VirtualQueryEx(h, addr, &m, unsafe.Sizeof(m))
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "process enumeration failed: %v\n", err)
-			writeSummary(w, host, opts, 0, 0, 0, true, []string{err.Error()}, nil, start)
-			return 1
+			break
 		}
-
-		dns := collect.DNSCacheEntries()
-		for h := range dns {
-			if p, ok := data.DomainMatchesHost(h); ok {
-				platformDNS = p + ":" + h
-				break
+		if m.State == windows.MEM_COMMIT && (m.Protect&windows.PAGE_GUARD) == 0 &&
+			(m.Protect&windows.PAGE_NOACCESS) == 0 {
+			region := make([]byte, m.RegionSize)
+			var read uintptr
+			_ = windows.ReadProcessMemory(h, m.BaseAddress, &region[0], m.RegionSize, &read)
+			if read > 0 {
+				buf = append(buf, region[:read]...)
+				if len(buf) > maxBytes {
+					buf = buf[:maxBytes]
+					break
+				}
 			}
 		}
-
-		targets = correlate.SelectTargets(procs, opts.IncludeBrowsers, opts.ScanAll, dns)
-		fmt.Fprintf(os.Stderr, "selected %d/%d processes for scanning\n", len(targets), len(procs))
+		next := m.BaseAddress + m.RegionSize
+		if next <= addr {
+			break
+		}
+		addr = next
 	}
+	return buf, nil
+}
 
-	for _, proc := range targets {
-		ctx := correlate.Context{
-			PlatformDNS: platformDNS,
-			Allowlisted: data.IsAllowlisted(proc.Name, proc.Path),
-		}
-
-		if err := staticScan(w, host, opts.RunID, proc, ctx, seen, &findings); err != nil {
-			partial = true
-			errs = append(errs, fmt.Sprintf("pid %d static: %v", proc.PID, err))
-		}
-
-		if opts.Profile == "standard" || opts.Profile == "deep" {
-			if err := memoryScan(w, host, opts.RunID, proc, ctx, seen, &findings); err != nil {
-				partial = true
-				errs = append(errs, fmt.Sprintf("pid %d memory: %v", proc.PID, err))
-			}
-		}
+func processImagePath(pid uint32) string {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
 	}
-
-	if len(opts.ScanPaths) > 0 {
-		if err := scanExtraPaths(w, host, opts.RunID, opts.ScanPaths, seen, &findings); err != nil {
-			partial = true
-			errs = append(errs, err.Error())
-		}
+	defer windows.CloseHandle(h)
+	var size uint32 = 32768
+	buf := make([]uint16, size)
+	err = windows.QueryFullProcessImageName(h, 0, &buf[0], &size)
+	if err != nil {
+		return ""
 	}
+	return windows.UTF16ToString(buf[:size])
+}
 
-	if opts.Profile == "deep" && opts.ETWDurationSec > 0 {
-		skipped = append(skipped, "etw_ephemeral_partial")
-		if err := collect.RunETWObservation(opts.ETWDurationSec, func(host string) {}); err != nil {
-			fmt.Fprintf(os.Stderr, "etw stage: %v\n", err)
-			partial = true
-			errs = append(errs, err.Error())
-		}
+func enumerateProcesses() ([]output.ProcessInfo, error) {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil, err
 	}
-
-	if opts.CollectTimeline {
-		tlProc := opts.TimelineProcessRegex
-		candidates, tErr := timeline.CollectLocalStealth(timeline.LocalCollectOptions{
-			Platform:     opts.TimelinePlatform,
-			ProcessRegex: tlProc,
-			StagingPaths: opts.TimelineStagingPaths,
-			MemoryOnly:   opts.TimelineMemoryOnly,
+	defer windows.CloseHandle(snap)
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	var out []output.ProcessInfo
+	if err := windows.Process32First(snap, &pe); err != nil {
+		return nil, err
+	}
+	for {
+		name := windows.UTF16ToString(pe.ExeFile[:])
+		path := processImagePath(pe.ProcessID)
+		if path == "" {
+			path = name
+		}
+		out = append(out, output.ProcessInfo{
+			PID:  int(pe.ProcessID),
+			PPID: int(pe.ParentProcessID),
+			Name: name,
+			Path: path,
 		})
-		if tErr != nil {
-			partial = true
-			errs = append(errs, "timeline: "+tErr.Error())
-		} else if len(candidates) > 0 {
-			n, wErr := timeline.WriteCandidates(w, host, opts.RunID, candidates)
-			timelineCount = n
-			if wErr != nil {
-				partial = true
-				errs = append(errs, "timeline write: "+wErr.Error())
-			} else {
-				fmt.Fprintf(os.Stderr, "timeline: %d local command_timeline records (no network)\n", timelineCount)
-			}
+		if err := windows.Process32Next(snap, &pe); err != nil {
+			break
 		}
-	} else {
-		skipped = append(skipped, "timeline_disabled")
 	}
-
-	writeSummary(w, host, opts, len(targets), findings, timelineCount, partial, errs, skipped, start)
-	if partial && findings == 0 {
-		return 2
-	}
-	if partial {
-		return 0
-	}
-	return 0
+	return out, nil
 }
 
-func staticScan(w *output.Writer, host, runID string, proc collect.Process, ctx correlate.Context, seen map[string]struct{}, findings *int) error {
-	if proc.Path == "" {
-		return nil
+func processMatches(re *regexp.Regexp, name, path string) bool {
+	if re.MatchString(name) || re.MatchString(path) {
+		return true
 	}
-	data, err := collect.ReadFileLimited(proc.Path, 16*1024*1024)
-	if err != nil {
-		return err
+	return re.MatchString(strings.ToLower(name)) || re.MatchString(strings.ToLower(path))
+}
+
+func memoryLimit(profile string) int {
+	switch strings.ToLower(profile) {
+	case "quick":
+		return 4 * 1024 * 1024
+	case "deep":
+		return 64 * 1024 * 1024
+	default:
+		return 16 * 1024 * 1024
 	}
-		for _, m := range detect.ScanBytes(data, 16) {
-			key := proc.Path + ":" + detect.Digest(m.Raw)
+}
+
+func Run(opts Options) (Result, error) {
+	if err := ValidateMode(opts.Mode); err != nil {
+		return Result{}, err
+	}
+	opts.CollectLocalTL = opts.Mode == "credentials-and-timeline"
+	res := Result{}
+	host := hostname()
+
+	seen := map[string]struct{}{}
+
+	addFindings := func(f []output.CredentialFinding) {
+		for _, row := range f {
+			key := row.Credential.SHA256 + row.Process.Path
 			if _, ok := seen[key]; ok {
 				continue
 			}
 			seen[key] = struct{}{}
-			related := githubRelatedContext(data, m)
-			f := correlate.BuildFinding(host, runID, proc, ctx, m, "static_file", nil, []string{"static_extraction"}, related)
-		if err := w.WriteFinding(f); err != nil {
-			return err
+			res.Findings = append(res.Findings, row)
 		}
-		*findings++
 	}
-	return nil
-}
 
-func memoryScan(w *output.Writer, host, runID string, proc collect.Process, ctx correlate.Context, seen map[string]struct{}, findings *int) error {
-	return collect.ScanProcessMemory(proc.PID, func(region collect.MemoryRegion, data []byte) error {
-		for _, m := range detect.ScanBytes(data, 8) {
-			key := fmt.Sprintf("%d:%x:%s", proc.PID, region.Base, detect.Digest(m.Raw))
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			mem := &output.MemoryInfo{
-				RegionType: region.RegionType,
-				Protection: region.Protection,
-				Unbacked:   region.Unbacked,
-				Base:       region.Base,
-				Size:       region.Size,
-			}
-			related := githubRelatedContext(data, m)
-			f := correlate.BuildFinding(host, runID, proc, ctx, m, "dynamic_memory", mem, []string{"memory_scan"}, related)
-			if err := w.WriteFinding(f); err != nil {
-				return err
-			}
-			*findings++
-		}
-		return nil
-	})
-}
-
-func scanExtraPaths(w *output.Writer, host, runID string, paths []string, seen map[string]struct{}, findings *int) error {
-	expanded, err := collect.ExpandScanPaths(paths)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(os.Stderr, "static-scanning %d extra paths\n", len(expanded))
-	proc := collect.Process{
-		Name:         "scan-path",
-		Path:         "",
-		SignerStatus: "external_path",
-	}
-	ctx := correlate.Context{}
-	for _, path := range expanded {
-		proc.Path = path
-		data, err := collect.ReadFileForScan(path)
+	for _, p := range opts.ScanPaths {
+		f, err := scanStaticFile(opts.RunID, p)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "skip %s: %v\n", path, err)
+			res.Errors = append(res.Errors, err.Error())
 			continue
 		}
-		for _, m := range detect.ScanBytes(data, 32) {
-			key := path + ":" + detect.Digest(m.Raw)
-			if _, ok := seen[key]; ok {
-				continue
+		addFindings(f)
+	}
+
+	if !opts.ScanPathOnly {
+		enableDebugPrivilege()
+		procs, err := enumerateProcesses()
+		if err != nil {
+			res.Errors = append(res.Errors, err.Error())
+		} else {
+			res.Procs = len(procs)
+			var procFilter *regexp.Regexp
+			if strings.TrimSpace(opts.ProcessRegex) != "" {
+				procFilter = regexp.MustCompile(opts.ProcessRegex)
 			}
-			seen[key] = struct{}{}
-			related := githubRelatedContext(data, m)
-			f := correlate.BuildFinding(host, runID, proc, ctx, m, "static_file", nil, []string{"scan_path", "static_extraction"}, related)
-			if err := w.WriteFinding(f); err != nil {
-				return err
+			if procFilter != nil && opts.WaitForProcessSec > 0 {
+				deadline := time.Now().Add(time.Duration(opts.WaitForProcessSec) * time.Second)
+				for time.Now().Before(deadline) {
+					procs, _ = enumerateProcesses()
+					for _, proc := range procs {
+						if processMatches(procFilter, proc.Name, proc.Path) {
+							goto processReady
+						}
+					}
+					time.Sleep(500 * time.Millisecond)
+				}
+			processReady:
+				procs, _ = enumerateProcesses()
 			}
-			*findings++
+			passes, sampleEvery := memoryScanPlan(opts)
+			includeNoise := opts.MemoryIncludeBrowserHosts
+			if opts.ScanLoadedModules {
+				recentH := opts.ModuleRecentHours
+				if recentH <= 0 {
+					recentH = 168
+				}
+				recentCutoff := time.Now().Add(-time.Duration(recentH) * time.Hour)
+				ordered := processScanOrder(procs)
+				res.ModuleFindings = scanLoadedModules(opts.RunID, host, ordered, includeNoise, procFilter, recentCutoff)
+			}
+			if !opts.ModuleScanOnly {
+				for pass := 0; pass < passes; pass++ {
+					procs, _ = enumerateProcesses()
+					ordered := processScanOrder(procs)
+					for _, proc := range ordered {
+						if !shouldScanProcess(proc.Name, proc.Path, includeNoise, procFilter) {
+							continue
+						}
+						addFindings(scanProcessMemory(uint32(proc.PID), opts.Profile, opts.RunID, host, proc))
+					}
+					if hasGitHubPATMemory(res.Findings) {
+						break
+					}
+					if pass+1 < passes {
+						time.Sleep(sampleEvery)
+					}
+				}
+			}
 		}
 	}
-	return nil
-}
 
-func githubRelatedContext(data []byte, m detect.Match) []string {
-	if m.Platform != "github" || m.CredType != "pat" {
-		return nil
+	if opts.CollectLocalTL {
+		paths := StagingPathsFromEnv()
+		for _, p := range paths {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				res.Errors = append(res.Errors, err.Error())
+				continue
+			}
+			lines := strings.Split(string(data), "\n")
+			for i, line := range lines {
+				row, ok := timeline.ParseStagingLine(line, fmt.Sprintf("%s:%d", p, i+1))
+				if !ok {
+					continue
+				}
+				res.Timeline = append(res.Timeline, output.CommandTimeline{
+					SchemaVersion: output.SchemaVersion,
+					RecordType:    "command_timeline",
+					RunID:         opts.RunID,
+					Platform:      row.Platform,
+					Source:        "local_file",
+					ContentMasked: timeline.MaskContent(row.Content),
+					ContentSHA256: timeline.HashContent(row.Content),
+					ParsedCommand: row.ParsedCommand,
+					EvidencePath:  row.EvidencePath,
+				})
+			}
+		}
+		if opts.ProcessRegex != "" {
+			re := regexp.MustCompile(opts.ProcessRegex)
+			procs, _ := enumerateProcesses()
+			for _, proc := range procs {
+				if !re.MatchString(proc.Name) {
+					continue
+				}
+				data, err := readProcessMemory(uint32(proc.PID), memoryLimit(opts.Profile))
+				if err != nil {
+					continue
+				}
+				text := string(data)
+				for _, line := range strings.Split(text, "\n") {
+					row, ok := timeline.ParseStagingLine(line, proc.Path)
+					if !ok {
+						continue
+					}
+					res.Timeline = append(res.Timeline, output.CommandTimeline{
+						SchemaVersion: output.SchemaVersion,
+						RecordType:    "command_timeline",
+						RunID:         opts.RunID,
+						Platform:      row.Platform,
+						Source:        "dynamic_memory",
+						ContentMasked: timeline.MaskContent(row.Content),
+						ContentSHA256: timeline.HashContent(row.Content),
+						ParsedCommand: row.ParsedCommand,
+						EvidencePath:  proc.Path,
+					})
+				}
+			}
+		}
 	}
-	return detect.GitHubRepoHintsNearby(data, m.Offset)
-}
 
-func writeSummary(w *output.Writer, host string, opts cli.HuntOptions, scanned, findings, timelineCount int, partial bool, errs, skipped []string, start time.Time) {
-	_ = w.WriteSummary(output.RunSummary{
-		RunID:               opts.RunID,
-		Host:                host,
-		Profile:             opts.Profile,
-		ProcessesScanned:    scanned,
-		FindingsCount:       findings,
-		TimelineCount:       timelineCount,
-		PartialFailure:      partial,
-		SkippedCapabilities: skipped,
-		Errors:              errs,
-		DurationMs:          time.Since(start).Milliseconds(),
-	})
+	_ = time.Now()
+	return res, nil
 }

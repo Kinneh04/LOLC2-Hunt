@@ -1,82 +1,81 @@
 package output
 
-import "lolc2-hunt/internal/version"
-
-const SchemaVersion = version.SchemaVersion
-
-type RecordType string
-
-const (
-	RecordRunSummary        RecordType = "run_summary"
-	RecordCredentialFinding RecordType = "credential_finding"
-	RecordCommandTimeline   RecordType = "command_timeline"
-	RecordDiagnostic        RecordType = "diagnostic"
-)
+const SchemaVersion = 1
 
 type ProcessInfo struct {
-	PID          uint32 `json:"pid"`
-	PPID         uint32 `json:"ppid"`
-	Name         string `json:"name"`
-	Path         string `json:"path,omitempty"`
-	CommandLine  string `json:"command_line,omitempty"`
+	PID         int    `json:"pid"`
+	PPID        int    `json:"ppid"`
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	CommandLine string `json:"command_line,omitempty"`
 	SignerStatus string `json:"signer_status,omitempty"`
-	User         string `json:"user,omitempty"`
+	User        string `json:"user,omitempty"`
 }
 
-type CredentialInfo struct {
+type Credential struct {
 	Platform       string   `json:"platform"`
-	Type           string   `json:"cred_type"`
+	CredType       string   `json:"cred_type"`
 	State          string   `json:"state"`
 	MaskedValue    string   `json:"masked_value"`
 	SHA256         string   `json:"sha256"`
-	RuleName       string   `json:"rule_name,omitempty"`
 	RelatedContext []string `json:"related_context,omitempty"`
 }
 
-type MemoryInfo struct {
-	RegionType string `json:"region_type,omitempty"`
-	Protection string `json:"protection,omitempty"`
-	Unbacked   bool   `json:"unbacked,omitempty"`
-	Base       uint64 `json:"base,omitempty"`
-	Size       uint64 `json:"size,omitempty"`
+type ModuleInfo struct {
+	Name         string `json:"name"`
+	Path         string `json:"path"`
+	SignerStatus string `json:"signer_status,omitempty"`
+	Signed       bool   `json:"signed"`
+	ModifiedUTC  string `json:"modified_utc,omitempty"`
+	SizeBytes         int64 `json:"size_bytes,omitempty"`
+	StaticCredCount   int   `json:"static_cred_count,omitempty"`
 }
 
-type NetworkInfo struct {
-	RemoteDomain string   `json:"remote_domain,omitempty"`
-	Signals      []string `json:"signals,omitempty"`
+type ModuleFinding struct {
+	SchemaVersion int          `json:"schema_version"`
+	RecordType    string       `json:"record_type"`
+	RunID         string       `json:"run_id"`
+	Host          string       `json:"host"`
+	Process       ProcessInfo  `json:"process"`
+	Module        ModuleInfo   `json:"module"`
+	Signals       []string     `json:"signals,omitempty"`
 }
 
 type CredentialFinding struct {
-	SchemaVersion int              `json:"schema_version"`
-	RecordType    RecordType       `json:"record_type"`
-	RunID         string           `json:"run_id,omitempty"`
-	Host          string           `json:"host"`
-	Process       ProcessInfo      `json:"process"`
-	Credential    CredentialInfo   `json:"credential"`
-	Memory        *MemoryInfo      `json:"memory,omitempty"`
-	Network       *NetworkInfo     `json:"network,omitempty"`
-	Signals       []string         `json:"signals,omitempty"`
+	SchemaVersion int         `json:"schema_version"`
+	RecordType    string      `json:"record_type"`
+	RunID         string      `json:"run_id"`
+	Host          string      `json:"host"`
+	Process       ProcessInfo `json:"process"`
+	Credential    Credential  `json:"credential"`
+	Signals       []string    `json:"signals,omitempty"`
+}
+
+type CommandTimeline struct {
+	SchemaVersion int    `json:"schema_version"`
+	RecordType    string `json:"record_type"`
+	RunID         string `json:"run_id"`
+	Platform      string `json:"platform"`
+	Source        string `json:"source"`
+	ContentMasked string `json:"content_masked"`
+	ContentSHA256 string `json:"content_sha256"`
+	ParsedCommand string `json:"parsed_command"`
+	EvidencePath  string `json:"evidence_path"`
+	TimestampUTC  string `json:"timestamp_utc,omitempty"`
+	Direction     string `json:"direction,omitempty"`
 }
 
 type RunSummary struct {
 	SchemaVersion      int      `json:"schema_version"`
-	RecordType         RecordType `json:"record_type"`
-	RunID              string   `json:"run_id,omitempty"`
-	Host               string   `json:"host"`
+	RecordType         string   `json:"record_type"`
+	RunID              string   `json:"run_id"`
 	Profile            string   `json:"profile"`
 	ProcessesScanned   int      `json:"processes_scanned"`
 	FindingsCount      int      `json:"findings_count"`
-	TimelineCount      int      `json:"timeline_count,omitempty"`
-	ArtifactBundlePath string   `json:"artifact_bundle_path,omitempty"`
+	ModuleFindingsCount int     `json:"module_findings_count,omitempty"`
+	TimelineCount      int      `json:"timeline_count"`
 	PartialFailure     bool     `json:"partial_failure"`
-	SkippedCapabilities []string `json:"skipped_capabilities,omitempty"`
 	Errors             []string `json:"errors,omitempty"`
-	DurationMs         int64    `json:"duration_ms"`
-}
-
-type Diagnostic struct {
-	SchemaVersion int        `json:"schema_version"`
-	RecordType    RecordType `json:"record_type"`
-	Level         string     `json:"level"`
-	Message       string     `json:"message"`
+	DurationMS         int64    `json:"duration_ms"`
+	ArtifactBundlePath string   `json:"artifact_bundle_path,omitempty"`
 }

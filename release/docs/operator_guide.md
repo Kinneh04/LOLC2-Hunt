@@ -46,3 +46,12 @@ lolc2-hunt.exe timeline --provider discord --guild-id GUILD_ID --token-file C:\s
 Endpoint hunt records `related_context` on GitHub PAT findings automatically; no extra hunt parameters.
 
 Disable local timeline on endpoints with `hunt --collect-timeline=false` if you need a credentials-only pass.
+
+## Lab variant (no tool inventory)
+
+`artifacts/Custom.LOLC2.Hunt.Local.yaml` runs the exe from a path on the endpoint (`ToolPath`, default `C:\Tools\lolc2-hunt.exe`) instead of Velociraptor's tool inventory. Same output rows. Use it when tool delivery fails or for single-VM lab runs. The error row `lolc2-hunt.exe not found at ToolPath` means the path is wrong.
+
+## Detection notes
+
+- The scanner skips its own process and `velociraptor*` processes (their memory holds this tool's rule text and the exe's built-in self-test sample).
+- Telegram `session_ref` keyword hits and phone numbers are reported only when a strong Telegram credential (api_id, api_hash, session string, bot token) is found in the same memory region/file. Repeated-digit numbers are rejected.
