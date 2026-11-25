@@ -8,15 +8,19 @@ import (
 
 // Common DLL search-order hijack names (generic; not implant-specific).
 var hijackBaseNames = map[string]struct{}{
-	"version.dll":       {},
-	"winmm.dll":         {},
-	"wlbsctrl.dll":      {},
+	"version.dll":         {},
+	"winmm.dll":           {},
+	"wlbsctrl.dll":        {},
 	"wpdshserviceobj.dll": {},
-	"uxtheme.dll":       {},
-	"cryptsp.dll":       {},
-	"profapi.dll":       {},
-	"chrome_elf.dll":    {},
-	"wtsapi32.dll":      {},
+	"uxtheme.dll":         {},
+	"cryptsp.dll":         {},
+	"profapi.dll":         {},
+	"chrome_elf.dll":      {},
+	"wtsapi32.dll":        {},
+	"winsta.dll":          {},
+	"cryptbase.dll":       {},
+	"dbghelp.dll":         {},
+	"dwmapi.dll":          {},
 }
 
 func isUserWritablePath(path string) bool {
@@ -50,11 +54,55 @@ func isBrowserOrGitHost(procName, procPath string) bool {
 	return strings.Contains(nl, "git") || strings.Contains(pl, `\github desktop\`)
 }
 
+func isC2CarrierHost(name, path string) bool {
+	nl := strings.ToLower(strings.TrimSpace(name))
+	pl := strings.ToLower(path)
+	if strings.Contains(nl, "discord") || strings.Contains(pl, "discord") {
+		return true
+	}
+	if strings.Contains(nl, "telegram") || strings.Contains(pl, "telegram") {
+		return true
+	}
+	if strings.Contains(nl, "python") || strings.HasSuffix(nl, "python.exe") {
+		return true
+	}
+	if strings.Contains(nl, "git") || strings.Contains(pl, `\github desktop\`) {
+		return true
+	}
+	if isBrowserOrGitHost(name, path) {
+		return true
+	}
+	return isHighPriorityHost(name, path)
+}
+
 func isOSModulePath(modulePath string) bool {
 	pl := strings.ToLower(filepath.Clean(modulePath))
 	return strings.Contains(pl, `\windows\system32\`) ||
 		strings.Contains(pl, `\windows\syswow64\`) ||
 		strings.Contains(pl, `\windows\winsxs\`)
+}
+
+func isPythonHostName(procName string) bool {
+	nl := strings.ToLower(strings.TrimSpace(procName))
+	return nl == "python.exe" || nl == "pythonw.exe" || strings.HasPrefix(nl, "python3") && strings.HasSuffix(nl, ".exe")
+}
+
+func isPythonStdlibModule(modulePath string) bool {
+	pl := strings.ToLower(filepath.Clean(modulePath))
+	if !strings.Contains(pl, `\programs\python\`) && !strings.Contains(pl, `\python3`) {
+		return false
+	}
+	if strings.Contains(pl, `\dlls\`) || strings.Contains(pl, `\lib\`) {
+		return true
+	}
+	if strings.HasSuffix(pl, `.pyd`) {
+		return true
+	}
+	base := filepath.Base(pl)
+	if strings.HasPrefix(base, "python3") && strings.HasSuffix(base, ".dll") {
+		return true
+	}
+	return false
 }
 
 func isVendorInstallTree(modulePath string) bool {
@@ -121,15 +169,27 @@ func analyzeModule(procName, procPath, modulePath string, signed bool, modTime t
 	return signals
 }
 
-func shouldModuleScanProcess(name, path string, includeNoiseHosts bool, procFilterMatched, procFilterActive bool) bool {
-	if procFilterActive {
-		return procFilterMatched
-	}
-	if procFilterMatched {
+func shouldCheckAuthenticode(modulePath string) bool {
+	base := strings.ToLower(filepath.Base(modulePath))
+	if _, hijack := hijackBaseNames[base]; hijack || base == "chrome_elf.dll" {
 		return true
 	}
-	// Loaded-module review always includes browsers/git (renamed sideloads); memory may still skip noise.
+	if isVendorInstallTree(modulePath) && !isUserWritablePath(modulePath) {
+		return false
+	}
+	return true
+}
+
+// shouldModuleScanProcess always includes browsers, git hosts, C2 carriers, and non-OS processes.
+func shouldModuleScanProcess(name, path string) bool {
+	nl := strings.ToLower(strings.TrimSpace(name))
+	if nl == "lolc2-hunt.exe" || nl == "velociraptor.exe" {
+		return false
+	}
 	if isBrowserOrGitHost(name, path) {
+		return true
+	}
+	if isC2CarrierHost(name, path) {
 		return true
 	}
 	if isHighPriorityHost(name, path) {
@@ -138,8 +198,15 @@ func shouldModuleScanProcess(name, path string, includeNoiseHosts bool, procFilt
 	if strings.EqualFold(name, "explorer.exe") {
 		return true
 	}
-	if includeNoiseHosts {
-		return !isNoiseHost(name)
+	if isScriptHost(name) {
+		return true
 	}
-	return !isNoiseHost(name)
+	if isStandaloneUserEXE(name, path) {
+		return true
+	}
+	switch nl {
+	case "system", "[system process]", "registry":
+		return false
+	}
+	return false
 }

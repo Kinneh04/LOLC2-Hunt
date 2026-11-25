@@ -3,8 +3,10 @@
 package hunt
 
 import (
+	"fmt"
 	"unsafe"
 
+	"cleanroom/lolc2-hunt/internal/detect"
 	"cleanroom/lolc2-hunt/internal/output"
 	"golang.org/x/sys/windows"
 )
@@ -12,10 +14,12 @@ import (
 const seDebugName = "SeDebugPrivilege"
 
 type memRegion struct {
-	base   uintptr
-	size   uintptr
-	prot   uint32
-	rwHeap bool
+	base        uintptr
+	size        uintptr
+	prot        uint32
+	rwHeap      bool
+	privateExec bool
+	imageRW     bool
 }
 
 func enableDebugPrivilege() {
@@ -58,11 +62,33 @@ func collectRegions(h windows.Handle, budget uintptr) []memRegion {
 		if m.State == windows.MEM_COMMIT && (m.Protect&windows.PAGE_GUARD) == 0 &&
 			(m.Protect&windows.PAGE_NOACCESS) == 0 {
 			rw := m.Protect&(windows.PAGE_READWRITE|windows.PAGE_WRITECOPY) != 0
+			pe := regionFlagsFromWin32(m.Type, m.Protect)
+			const memImage = 0x1000000
+			const memPrivate = 0x20000
+			imgRW := m.Type == memImage && rw
+			if m.Type == memImage && !rw {
+				next := m.BaseAddress + m.RegionSize
+				if next <= addr {
+					break
+				}
+				addr = next
+				continue
+			}
+			if m.Type != memPrivate && m.Type != memImage {
+				next := m.BaseAddress + m.RegionSize
+				if next <= addr {
+					break
+				}
+				addr = next
+				continue
+			}
 			regions = append(regions, memRegion{
-				base:   m.BaseAddress,
-				size:   m.RegionSize,
-				prot:   m.Protect,
-				rwHeap: rw,
+				base:        m.BaseAddress,
+				size:        m.RegionSize,
+				prot:        m.Protect,
+				rwHeap:      rw && m.Type == memPrivate,
+				privateExec: pe,
+				imageRW:     imgRW,
 			})
 		}
 		next := m.BaseAddress + m.RegionSize
@@ -77,15 +103,21 @@ func collectRegions(h windows.Handle, budget uintptr) []memRegion {
 	return regions
 }
 
-func scanProcessMemory(pid uint32, profile string, runID, host string, proc output.ProcessInfo) []output.CredentialFinding {
+func scanProcessMemory(pid uint32, runID, host string, proc output.ProcessInfo) ([]output.CredentialFinding, []RecoveredSecret) {
+	return scanProcessMemoryBudget(pid, runID, host, proc, 64*1024*1024)
+}
+
+func scanProcessMemoryBudget(pid uint32, runID, host string, proc output.ProcessInfo, totalBudget uint64) ([]output.CredentialFinding, []RecoveredSecret) {
 	h, err := openProcessForMemory(pid)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer windows.CloseHandle(h)
 
-	perRegion := regionCap(profile)
-	totalBudget := processMemoryBudget(profile)
+	perRegion := uint64(2 * 1024 * 1024)
+	if totalBudget == 0 {
+		totalBudget = 64 * 1024 * 1024
+	}
 	src := ScanSource{
 		Path:   proc.Path,
 		PID:    proc.PID,
@@ -96,28 +128,43 @@ func scanProcessMemory(pid uint32, profile string, runID, host string, proc outp
 	}
 
 	seen := map[string]struct{}{}
+	secretSeen := map[string]struct{}{}
 	var findings []output.CredentialFinding
+	var recovered []RecoveredSecret
 	regions := collectRegions(h, uintptr(totalBudget))
-	// Decrypted PATs usually sit in heap RW pages during sleepmask wake.
 	var ordered []memRegion
+	const maxImageRW = 1024 * 1024
 	for _, r := range regions {
-		if r.rwHeap {
+		if !r.imageRW {
+			continue
+		}
+		if r.size > maxImageRW {
+			continue
+		}
+		ordered = append(ordered, r)
+	}
+	for _, r := range regions {
+		if r.privateExec {
 			ordered = append(ordered, r)
 		}
 	}
 	for _, r := range regions {
-		if !r.rwHeap {
+		if r.rwHeap && !r.privateExec {
 			ordered = append(ordered, r)
 		}
 	}
 
 	var scanned uintptr
+	var carry []byte
+	var prevEnd uintptr
 	budget := uintptr(totalBudget)
 	perReg := uintptr(perRegion)
-	var carry []byte
 	for _, r := range ordered {
 		if scanned >= budget {
 			break
+		}
+		if r.base != prevEnd {
+			carry = nil
 		}
 		regionSize := r.size
 		if regionSize > perReg {
@@ -130,46 +177,69 @@ func scanProcessMemory(pid uint32, profile string, runID, host string, proc outp
 		var read uintptr
 		_ = windows.ReadProcessMemory(h, r.base, &chunk[0], regionSize, &read)
 		if read == 0 {
+			carry = nil
+			prevEnd = 0
 			continue
 		}
 		scanned += read
+		prevEnd = r.base + read
 		buf := chunk[:read]
 		if len(carry) > 0 {
 			buf = append(append([]byte{}, carry...), buf...)
 		}
 		if len(buf) > 256 {
 			carry = append([]byte{}, buf[len(buf)-256:]...)
+		} else {
+			carry = append([]byte{}, buf...)
 		}
-		for _, row := range FindingsFromBytes(runID, host, src, buf) {
-			key := row.Credential.SHA256 + row.Process.Path
+		rows, secrets, _ := FindingsFromBytes(runID, host, src, buf)
+		for _, row := range rows {
+			key := fmt.Sprintf("%d|%s", proc.PID, row.Credential.SHA256)
 			if _, ok := seen[key]; ok {
 				continue
 			}
 			seen[key] = struct{}{}
 			findings = append(findings, row)
 		}
+		for _, s := range secrets {
+			key := s.Platform + "|" + s.CredType + "|" + s.Value
+			if _, ok := secretSeen[key]; ok {
+				continue
+			}
+			secretSeen[key] = struct{}{}
+			recovered = append(recovered, s)
+		}
+		if r.imageRW || r.privateExec {
+			for _, m := range detect.ScanSleepMaskXOR(buf) {
+				sha := detect.SHA256Hex(m.Value)
+				key := fmt.Sprintf("%d|%s", proc.PID, sha)
+				if _, ok := seen[key]; !ok {
+					seen[key] = struct{}{}
+					findings = append(findings, output.CredentialFinding{
+						SchemaVersion: output.SchemaVersion,
+						RecordType:    "credential_finding",
+						RunID:         runID,
+						Host:          host,
+						Process:       proc,
+						Credential: output.Credential{
+							Platform:    m.Platform,
+							CredType:    m.CredType,
+							State:       "dynamic_memory",
+							MaskedValue: m.Value,
+							SHA256:      sha,
+						},
+						Signals: appendContextSignals(src.Signal, proc.Name, m.Platform),
+					})
+				}
+				if sec := maybeRecoverSecret(m.Platform, m.CredType, m.Value, m.RelatedContext, proc.Name, proc.PID, "memory_scan"); sec != nil {
+					sk := sec.Platform + "|" + sec.CredType + "|" + sec.Value
+					if _, ok := secretSeen[sk]; !ok {
+						secretSeen[sk] = struct{}{}
+						recovered = append(recovered, *sec)
+					}
+				}
+			}
+		}
 	}
-	return findings
-}
-
-func regionCap(profile string) uint64 {
-	switch profile {
-	case "quick":
-		return 2 * 1024 * 1024
-	case "deep":
-		return 16 * 1024 * 1024
-	default:
-		return 8 * 1024 * 1024
-	}
-}
-
-func processMemoryBudget(profile string) uint64 {
-	switch profile {
-	case "quick":
-		return 64 * 1024 * 1024
-	case "deep":
-		return 1024 * 1024 * 1024
-	default:
-		return 512 * 1024 * 1024
-	}
+	return findings, recovered
 }

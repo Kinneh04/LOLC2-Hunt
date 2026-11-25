@@ -46,10 +46,11 @@ func ScanAll(data []byte, signals []string) []Match {
 			all = append(all, m)
 		}
 	}
+	u := UTF16LEBytes(data)
 	add(ScanBuffer(data, signals))
-	if u := UTF16LEBytes(data); len(u) > 0 {
+	if len(u) > 0 {
 		add(ScanBuffer(u, signals))
 	}
-	add(ScanRawGitHubPATs(data))
+	add(ScanRawGitHubPATs(data, u))
 	return all
 }

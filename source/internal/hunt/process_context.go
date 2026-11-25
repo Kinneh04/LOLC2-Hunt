@@ -3,7 +3,6 @@
 package hunt
 
 import (
-	"regexp"
 	"sort"
 	"strings"
 
@@ -20,10 +19,14 @@ func processScanOrder(procs []output.ProcessInfo) []output.ProcessInfo {
 		pri := 50
 		if isHighPriorityHost(p.Name, p.Path) {
 			pri = 0
-		} else if isNoiseHost(p.Name) {
-			pri = 200
+		} else if isC2CarrierHost(p.Name, p.Path) {
+			pri = 5
+		} else if isBrowserOrGitHost(p.Name, p.Path) {
+			pri = 10
 		} else if strings.EqualFold(p.Name, "explorer.exe") {
 			pri = 15
+		} else if isNoiseHost(p.Name) {
+			pri = 200
 		}
 		rows = append(rows, ranked{proc: p, pri: pri})
 	}
@@ -40,12 +43,12 @@ func processScanOrder(procs []output.ProcessInfo) []output.ProcessInfo {
 	return out
 }
 
-func shouldScanProcess(name, path string, includeNoiseHosts bool, procFilter *regexp.Regexp) bool {
-	if procFilter != nil {
-		return processMatches(procFilter, name, path)
+func moduleFindingPIDs(findings []output.ModuleFinding) map[int]struct{} {
+	out := map[int]struct{}{}
+	for _, row := range findings {
+		if row.Process.PID > 0 {
+			out[row.Process.PID] = struct{}{}
+		}
 	}
-	if !includeNoiseHosts && isNoiseHost(name) {
-		return false
-	}
-	return true
+	return out
 }

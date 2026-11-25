@@ -20,29 +20,12 @@ Build a Windows endpoint scanner plus server-side timeline collector for **LOLC2
 
 ## 2. Operator surface (only these choices)
 
-### 2.1 Endpoint — `hunt`
+| Mode | CLI `--mode` | Behavior |
+|------|--------------|----------|
+| API key only | `api-key-only` | Automatic credential hunt (Discord, Telegram, GitHub) across browsers and C2 carriers |
+| API key + history | `api-key-and-history` | Same, then pull command history with recovered keys (guilds/repos auto-discovered) |
 
-| Mode | CLI `--mode` | `CollectTimeline` |
-|------|--------------|-------------------|
-| Credentials only | `credentials-only` | off |
-| Credentials + local timeline | `credentials-and-timeline` | on |
-
-Velociraptor artifact parameters: **`HuntMode`** (`APIKeyOnly` | `APIKeyAndTimeline`), optional **`RunID`**. Map to `--mode` only; do not expose profile/regex in the GUI.
-
-### 2.2 Server — `timeline`
-
-Single flow; **`--provider auto`** default.
-
-| Input | Required |
-|-------|----------|
-| `--token-file` | yes (bot token or GitHub PAT on server) |
-| `--findings-file` | yes for auto provider + GitHub repo hints |
-| `--guild-id` | only if Discord and guild not inferable from findings |
-| `--run-id` | optional |
-
-Auto logic: from hunt NDJSON, use `credential_finding.platform` (`discord` vs `github`). GitHub repo scope from `credential.related_context` when present; else PAT-visible repos (cap via flag/env). Discord guild from numeric snowflake in findings when present.
-
-Velociraptor server artifact: **`TokenFile`**, **`FindingsFile`**, optional **`GuildId`**, **`RunID`**.
+Velociraptor artifact parameter: **`HuntMode`** (`APIKeyOnly` | `PullDataWithAPIKey`). Map to `--mode` only. No other CLI flags.
 
 ---
 
@@ -50,16 +33,7 @@ Velociraptor server artifact: **`TokenFile`**, **`FindingsFile`**, optional **`G
 
 Do **not** ship default paths to specific malware staging layouts, default process-name allow/deny lists tied to one family, or fixed `owner/repo` values.
 
-Optional **environment** (document for operators):
-
-| Variable | Scope |
-|----------|--------|
-| `LOLC2_HUNT_TIMELINE_STAGING` | Comma-separated local files for command timeline |
-| `LOLC2_HUNT_TIMELINE_PROCESS_REGEX` | Processes scanned for command strings in memory |
-| `LOLC2_HUNT_BUNDLE_ROOT` | GitHub API bundle root on server |
-| `LOLC2_HUNT_GITHUB_MAX_REPOS` | Cap PAT repo discovery |
-
-CLI may expose advanced hunt flags for lab use; production artifacts use **mode** only.
+Detection of browsers (Chrome, Edge, Firefox, Brave), Discord, Telegram, Python, GitHub Desktop, and common LOLBIN hosts is automatic. Production artifacts expose **mode** only.
 
 ---
 
@@ -81,41 +55,33 @@ Rules may live in Go regex and/or embedded YARA; keep patterns format-based.
 
 ## 5. Hunt pipeline (Windows)
 
-1. Enumerate processes (sensible default scope; lab may override via flags).
-2. Static read of executable/config paths; optional **`--scan-path`** for arbitrary files.
-3. Memory scan for credential rules (profile-driven depth: quick / standard / deep acceptable internally; artifact uses defaults).
-4. If `credentials-and-timeline`: read staging paths from flag or env; scan processes matching timeline regex if set — otherwise skip memory timeline.
-5. Emit `credential_finding` rows; local `command_timeline` if any; final **`run_summary`** (counts, errors, duration).
+1. Enumerate processes; scan loaded modules on browsers, Git hosts, C2 carriers, and non-OS hosts.
+2. Emit `module_finding` rows and static `credential_finding` rows from suspicious modules.
+3. Flag suspicious outbound ESTABLISHED sockets (`connection_finding`).
+4. Memory-scan module-hit PIDs first (uncapped), then C2 carriers and connection-hit PIDs, with bounded multi-pass sampling for sleep-masked tokens.
+5. If `api-key-and-history`: pull Discord/GitHub/Telegram command history using recovered keys in-process (no temp token files).
+6. Emit final **`run_summary`**.
 
 Stderr = diagnostics; stdout = NDJSON only.
 
 ---
 
-## 6. Local command timeline (endpoint)
-
-Sources:
-
-- Text files (operator-supplied paths): lines matching common LOLC2 shapes (`!cmd`, `!shell`, `cmd …`, etc.).
-- Process memory (when regex configured): same parsers; avoid scanning known benign chat clients via configurable scope, not hardcoded implant names.
-
-Fields: `record_type=command_timeline`, `platform` label, `source=local_file` or memory evidence path, masked content, `parsed_command`.
-
----
-
-## 7. Server timeline
+## 6. Command history pull (`api-key-and-history`)
 
 ### Discord
 
+- Auto-discover guilds via `/users/@me/guilds`.
 - Read-only: list guild channels, fetch recent messages (bounded page size).
-- Emit `command_timeline` with `platform=discord`, evidence referencing channel/guild.
+- Emit `command_timeline` with `platform=discord`.
 
 ### GitHub
 
-- Build forensic bundle under configurable directory: issues, comments, PRs, releases, commits (API JSON); optional git mirror (skippable flag).
-- Parse issue/comment bodies into `command_timeline` (`platform=github`, `source=github_archive`).
-- Parse `cmd …` and similar from comment text generically.
+- Repo from `related_context` or PAT-visible repos; newest issue comments.
+- Emit `command_timeline` with `platform=github`.
 
-Emit `run_summary.artifact_bundle_path` for GitHub runs.
+### Telegram
+
+- Read-only `getUpdates`; emit matching command-shaped messages.
 
 ---
 
@@ -135,8 +101,7 @@ Emit `run_summary.artifact_bundle_path` for GitHub runs.
 
 | Artifact | Type | Invokes |
 |----------|------|---------|
-| `Custom.LOLC2.Hunt` | CLIENT | `hunt --mode … --format ndjson --run-id …` |
-| `Custom.LOLC2.Timeline` | SERVER | `timeline --provider auto --token-file … --findings-file …` |
+| `Custom.LOLC2.Hunt` | CLIENT | `lolc2-hunt.exe --mode api-key-only\|api-key-and-history` |
 
 Tool name: **`LOLC2HuntWindows`** (single uploaded EXE).
 
@@ -160,7 +125,7 @@ Supporting contracts: **[NDJSON-CONTRACT.md](NDJSON-CONTRACT.md)**, **[DETECTION
 
 ## 12. Deliverables checklist
 
-- [ ] `lolc2-hunt.exe` — `hunt`, `timeline`, `help`, `version`, `self-test`
+- [ ] `lolc2-hunt.exe` — `--mode api-key-only|api-key-and-history`, `--help`
 - [ ] Velociraptor YAMLs (§9)
 - [ ] `data/domains.csv` / allowlist for DNS-assisted process selection (editable tables, not Go string literals for one case)
 - [ ] Tests passing [TEST-SUITE.md](TEST-SUITE.md) T0–T4 (T5 optional; T6 required)

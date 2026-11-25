@@ -2,27 +2,7 @@ package detect
 
 import (
 	"bytes"
-	"unicode/utf16"
 )
-
-func decodeUTF16LE(b []byte) []byte {
-	if len(b) < 4 || len(b)%2 != 0 {
-		return nil
-	}
-	u16 := make([]uint16, 0, len(b)/2)
-	for i := 0; i+1 < len(b); i += 2 {
-		u16 = append(u16, uint16(b[i])|uint16(b[i+1])<<8)
-	}
-	runes := utf16.Decode(u16)
-	out := make([]byte, 0, len(runes))
-	for _, r := range runes {
-		if r < 32 || r > 126 {
-			continue
-		}
-		out = append(out, byte(r))
-	}
-	return out
-}
 
 func extractGitHubPATAt(data []byte, start int) (string, bool) {
 	if start < 0 || start >= len(data) {
@@ -43,16 +23,23 @@ func extractGitHubPATAt(data []byte, start int) (string, bool) {
 	}
 	val := string(rest[:end])
 	if bytes.HasPrefix(rest, []byte("github_pat_")) && len(val) >= 30 {
-		return val, true
+		if githubPATPlausible(val) {
+			return val, true
+		}
+		return "", false
 	}
 	if len(val) == 40 && (bytes.HasPrefix(rest, []byte("ghp_")) || bytes.HasPrefix(rest, []byte("gho_"))) {
-		return val, true
+		if githubPATPlausible(val) {
+			return val, true
+		}
+		return "", false
 	}
 	return "", false
 }
 
 // ScanRawGitHubPATs finds PAT-shaped secrets in binary buffers (process memory).
-func ScanRawGitHubPATs(data []byte) []Match {
+// utf16View is optional pre-decoded UTF-16LE printable view (same as ScanAll produces).
+func ScanRawGitHubPATs(data []byte, utf16View []byte) []Match {
 	var out []Match
 	needles := [][]byte{[]byte("github_pat_"), []byte("ghp_"), []byte("gho_")}
 	seen := map[string]struct{}{}
@@ -87,11 +74,8 @@ func ScanRawGitHubPATs(data []byte) []Match {
 		}
 	}
 	scan(data, 0)
-	if u := decodeUTF16LE(data); len(u) > 0 {
-		scan(u, 0)
-	}
-	if u := UTF16LEBytes(data); len(u) > 0 {
-		scan(u, 0)
+	if len(utf16View) > 0 {
+		scan(utf16View, 0)
 	}
 	return out
 }

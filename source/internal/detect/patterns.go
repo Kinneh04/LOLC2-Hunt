@@ -20,7 +20,7 @@ var rules = []struct {
 		Platform: "discord",
 		CredType: "webhook",
 		Re: regexp.MustCompile(
-			`https?://(?:discord(?:app)?\.com)/api(?:/v\d+)?/webhooks/\d{17,20}/[A-Za-z0-9_-]{20,}`,
+			`https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d{17,20}/[A-Za-z0-9_-]{60,}`,
 		),
 	},
 	{
@@ -52,7 +52,6 @@ var rules = []struct {
 var (
 	tgAPIID   = regexp.MustCompile(`(?i)(?:api_id|app_id)\s*[=:]\s*["']?(\d{5,10})["']?`)
 	tgAPIHash = regexp.MustCompile(`(?i)api_hash\s*[=:]\s*["']?([a-fA-F0-9]{32})["']?`)
-	tgPhone   = regexp.MustCompile(`\+[1-9]\d{7,14}\b`)
 )
 
 func ScanBuffer(data []byte, signals []string) []Match {
@@ -88,6 +87,9 @@ func ScanBuffer(data []byte, signals []string) []Match {
 			}
 			if rule.Context {
 				m.RelatedContext = GitHubRelatedContext(data, loc[0])
+				if rule.CredType == "pat" && !githubPATPlausible(val) {
+					continue
+				}
 			}
 			if rule.Platform == "telegram" && rule.CredType == "bot_token" {
 				if !telegramBotTokenPlausible(val) {
@@ -102,9 +104,6 @@ func ScanBuffer(data []byte, signals []string) []Match {
 	}
 	matches = append(matches, scanTelegramContextFields(data)...)
 	matches = append(matches, ScanSessionRefs(data)...)
-	matches = append(matches, ScanDiscordContext(data)...)
-	matches = append(matches, ScanTelegramContext(data)...)
-	matches = append(matches, ScanRawContext(data)...)
 	return dedupeMatches(matches)
 }
 
@@ -131,6 +130,9 @@ func scanTelegramContextFields(data []byte) []Match {
 					continue
 				}
 				val := run.Text[loc[2]:loc[3]]
+				if !apiIDPlausible(val) {
+					continue
+				}
 				out = append(out, Match{
 					Platform: "telegram",
 					CredType: "api_id",
@@ -145,26 +147,14 @@ func scanTelegramContextFields(data []byte) []Match {
 					continue
 				}
 				val := run.Text[loc[2]:loc[3]]
+				if !apiHashPlausible(val) {
+					continue
+				}
 				out = append(out, Match{
 					Platform: "telegram",
 					CredType: "api_hash",
 					Value:    val,
 					Offset:   run.Offset + loc[2],
-				})
-			}
-		}
-		if tgPhone.MatchString(run.Text) {
-			for _, loc := range tgPhone.FindAllStringIndex(run.Text, -1) {
-				val := run.Text[loc[0]:loc[1]]
-				abs := run.Offset + loc[0]
-				if localPrintableRatio(data, abs, 24) < 0.9 {
-					continue
-				}
-				out = append(out, Match{
-					Platform: "telegram",
-					CredType: "phone",
-					Value:    val,
-					Offset:   abs,
 				})
 			}
 		}

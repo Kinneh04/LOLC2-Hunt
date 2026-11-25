@@ -8,6 +8,7 @@ import (
 var (
 	ghURLRepo   = regexp.MustCompile(`(?i)github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)`)
 	ghAPIRepo   = regexp.MustCompile(`(?i)api\.github\.com/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)`)
+	ghPathRepo  = regexp.MustCompile(`(?i)/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)`)
 	ghOwnerLit  = regexp.MustCompile(`(?i)\bowner\s*=\s*["']([A-Za-z0-9_.-]+)["']`)
 	ghRepoLit   = regexp.MustCompile(`(?i)\brepo\s*=\s*["']([A-Za-z0-9_.-]+)["']`)
 )
@@ -39,6 +40,9 @@ func GitHubRelatedContext(data []byte, offset int) []string {
 		add(m[1], m[2])
 	}
 	for _, m := range ghAPIRepo.FindAllStringSubmatch(window, -1) {
+		add(m[1], m[2])
+	}
+	for _, m := range ghPathRepo.FindAllStringSubmatch(window, -1) {
 		add(m[1], m[2])
 	}
 	owners := ghOwnerLit.FindAllStringSubmatch(window, -1)

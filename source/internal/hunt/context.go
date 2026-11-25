@@ -27,7 +27,7 @@ func isHighPriorityHost(name, path string) bool {
 	if strings.Contains(nl, "mini_host") || strings.Contains(nl, "gitc2") || strings.Contains(nl, "gitcy") {
 		return true
 	}
-	if strings.Contains(pl, "eval-lab") || strings.Contains(pl, "lolc2") {
+	if strings.Contains(pl, "eval-lab") {
 		return true
 	}
 	switch nl {

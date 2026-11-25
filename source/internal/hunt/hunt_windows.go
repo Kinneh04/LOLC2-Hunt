@@ -5,40 +5,28 @@ package hunt
 import (
 	"fmt"
 	"os"
-	"regexp"
+	"path/filepath"
 	"strings"
 	"time"
 	"unsafe"
 
+	"cleanroom/lolc2-hunt/internal/discordapi"
+	"cleanroom/lolc2-hunt/internal/githubapi"
 	"cleanroom/lolc2-hunt/internal/output"
-	"cleanroom/lolc2-hunt/internal/timeline"
+	"cleanroom/lolc2-hunt/internal/telegramapi"
 	"golang.org/x/sys/windows"
 )
 
-type Options struct {
-	Mode                    string
-	RunID                   string
-	Profile                 string
-	ScanPathOnly            bool
-	ScanPaths               []string
-	ProcessRegex               string
-	WaitForProcessSec            int
-	MemorySampleSec              int
-	MemorySampleIntervalSec      int
-	MemoryIncludeBrowserHosts    bool
-	ScanLoadedModules            bool
-	ModuleScanOnly               bool
-	ModuleRecentHours            int
-	CollectLocalTL               bool
-}
-
-type Result struct {
-	Findings       []output.CredentialFinding
-	ModuleFindings []output.ModuleFinding
-	Timeline       []output.CommandTimeline
-	Errors         []string
-	Procs          int
-}
+const (
+	// Memory is only for key recovery on already-confirmed C2 hosts.
+	maxMemoryTargets     = 10
+	maxDiscordMemoryPIDs = 4
+	sleepMaskPollPasses  = 6
+	autoSampleInterval   = time.Second
+	sleepMaskPassBudget  = 16 * 1024 * 1024
+	winstaPollPasses     = 40
+	winstaPollInterval   = 250 * time.Millisecond
+)
 
 func hostname() string {
 	h, err := os.Hostname()
@@ -46,56 +34,6 @@ func hostname() string {
 		return "unknown"
 	}
 	return h
-}
-
-func scanStaticFile(runID, path string) ([]output.CredentialFinding, error) {
-	data, err := ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	src := ScanSource{
-		Path:   path,
-		Name:   "scan-path",
-		State:  "static_file",
-		Signal: []string{"static_file"},
-	}
-	return FindingsFromBytes(runID, hostname(), src, data), nil
-}
-
-func readProcessMemory(pid uint32, maxBytes int) ([]byte, error) {
-	h, err := openProcessForMemory(pid)
-	if err != nil {
-		return nil, err
-	}
-	defer windows.CloseHandle(h)
-	var m windows.MemoryBasicInformation
-	addr := uintptr(0)
-	var buf []byte
-	for len(buf) < maxBytes {
-		err := windows.VirtualQueryEx(h, addr, &m, unsafe.Sizeof(m))
-		if err != nil {
-			break
-		}
-		if m.State == windows.MEM_COMMIT && (m.Protect&windows.PAGE_GUARD) == 0 &&
-			(m.Protect&windows.PAGE_NOACCESS) == 0 {
-			region := make([]byte, m.RegionSize)
-			var read uintptr
-			_ = windows.ReadProcessMemory(h, m.BaseAddress, &region[0], m.RegionSize, &read)
-			if read > 0 {
-				buf = append(buf, region[:read]...)
-				if len(buf) > maxBytes {
-					buf = buf[:maxBytes]
-					break
-				}
-			}
-		}
-		next := m.BaseAddress + m.RegionSize
-		if next <= addr {
-			break
-		}
-		addr = next
-	}
-	return buf, nil
 }
 
 func processImagePath(pid uint32) string {
@@ -144,171 +82,547 @@ func enumerateProcesses() ([]output.ProcessInfo, error) {
 	return out, nil
 }
 
-func processMatches(re *regexp.Regexp, name, path string) bool {
-	if re.MatchString(name) || re.MatchString(path) {
-		return true
-	}
-	return re.MatchString(strings.ToLower(name)) || re.MatchString(strings.ToLower(path))
-}
-
-func memoryLimit(profile string) int {
-	switch strings.ToLower(profile) {
-	case "quick":
-		return 4 * 1024 * 1024
-	case "deep":
-		return 64 * 1024 * 1024
-	default:
-		return 16 * 1024 * 1024
-	}
-}
-
 func Run(opts Options) (Result, error) {
+	opts.Mode = NormalizeMode(opts.Mode)
 	if err := ValidateMode(opts.Mode); err != nil {
 		return Result{}, err
 	}
-	opts.CollectLocalTL = opts.Mode == "credentials-and-timeline"
 	res := Result{}
 	host := hostname()
-
 	seen := map[string]struct{}{}
+	secretSeen := map[string]struct{}{}
+	authCache := map[string]bool{}
 
-	addFindings := func(f []output.CredentialFinding) {
+	var skipDiscordClientRecover bool
+	addFindings := func(f []output.CredentialFinding, secrets []RecoveredSecret) {
 		for _, row := range f {
-			key := row.Credential.SHA256 + row.Process.Path
+			key := fmt.Sprintf("%d|%s|%s", row.Process.PID, row.Credential.SHA256, row.Credential.State)
 			if _, ok := seen[key]; ok {
 				continue
 			}
 			seen[key] = struct{}{}
 			res.Findings = append(res.Findings, row)
 		}
-	}
-
-	for _, p := range opts.ScanPaths {
-		f, err := scanStaticFile(opts.RunID, p)
-		if err != nil {
-			res.Errors = append(res.Errors, err.Error())
-			continue
-		}
-		addFindings(f)
-	}
-
-	if !opts.ScanPathOnly {
-		enableDebugPrivilege()
-		procs, err := enumerateProcesses()
-		if err != nil {
-			res.Errors = append(res.Errors, err.Error())
-		} else {
-			res.Procs = len(procs)
-			var procFilter *regexp.Regexp
-			if strings.TrimSpace(opts.ProcessRegex) != "" {
-				procFilter = regexp.MustCompile(opts.ProcessRegex)
-			}
-			if procFilter != nil && opts.WaitForProcessSec > 0 {
-				deadline := time.Now().Add(time.Duration(opts.WaitForProcessSec) * time.Second)
-				for time.Now().Before(deadline) {
-					procs, _ = enumerateProcesses()
-					for _, proc := range procs {
-						if processMatches(procFilter, proc.Name, proc.Path) {
-							goto processReady
-						}
-					}
-					time.Sleep(500 * time.Millisecond)
-				}
-			processReady:
-				procs, _ = enumerateProcesses()
-			}
-			passes, sampleEvery := memoryScanPlan(opts)
-			includeNoise := opts.MemoryIncludeBrowserHosts
-			if opts.ScanLoadedModules {
-				recentH := opts.ModuleRecentHours
-				if recentH <= 0 {
-					recentH = 168
-				}
-				recentCutoff := time.Now().Add(-time.Duration(recentH) * time.Hour)
-				ordered := processScanOrder(procs)
-				res.ModuleFindings = scanLoadedModules(opts.RunID, host, ordered, includeNoise, procFilter, recentCutoff)
-			}
-			if !opts.ModuleScanOnly {
-				for pass := 0; pass < passes; pass++ {
-					procs, _ = enumerateProcesses()
-					ordered := processScanOrder(procs)
-					for _, proc := range ordered {
-						if !shouldScanProcess(proc.Name, proc.Path, includeNoise, procFilter) {
-							continue
-						}
-						addFindings(scanProcessMemory(uint32(proc.PID), opts.Profile, opts.RunID, host, proc))
-					}
-					if hasGitHubPATMemory(res.Findings) {
-						break
-					}
-					if pass+1 < passes {
-						time.Sleep(sampleEvery)
-					}
-				}
-			}
-		}
-	}
-
-	if opts.CollectLocalTL {
-		paths := StagingPathsFromEnv()
-		for _, p := range paths {
-			data, err := os.ReadFile(p)
-			if err != nil {
-				res.Errors = append(res.Errors, err.Error())
+		for _, s := range secrets {
+			if skipDiscordClientRecover && s.Platform == "discord" && s.CredType == "bot_token" &&
+				strings.EqualFold(s.ProcessName, "Discord.exe") && s.Source != "winsta_dll_image_scan" {
 				continue
 			}
-			lines := strings.Split(string(data), "\n")
-			for i, line := range lines {
-				row, ok := timeline.ParseStagingLine(line, fmt.Sprintf("%s:%d", p, i+1))
+			key := s.Platform + "|" + s.CredType + "|" + s.Value
+			if _, ok := secretSeen[key]; ok {
+				continue
+			}
+			secretSeen[key] = struct{}{}
+			res.Recovered = append(res.Recovered, s)
+		}
+	}
+
+	enableDebugPrivilege()
+	procs, err := enumerateProcesses()
+	if err != nil {
+		res.Errors = append(res.Errors, err.Error())
+		return res, nil
+	}
+	selfPID := os.Getpid()
+	filteredProcs := procs[:0]
+	for _, p := range procs {
+		if p.PID == selfPID || strings.EqualFold(p.Name, "lolc2-hunt.exe") {
+			continue
+		}
+		filteredProcs = append(filteredProcs, p)
+	}
+	procs = filteredProcs
+	enrichProcessCommandLines(procs)
+	res.Procs = len(procs)
+
+	recentCutoff := time.Now().Add(-168 * time.Hour)
+	ordered := processScanOrder(procs)
+	moduleStart := time.Now()
+	var modProcs int
+	var staticCreds []output.CredentialFinding
+	var staticSecrets []RecoveredSecret
+	res.ModuleFindings, modProcs, staticCreds, staticSecrets = scanLoadedModules(opts.RunID, host, ordered, recentCutoff)
+	res.ModuleProcessesScanned = modProcs
+	res.ModulePhaseMS = time.Since(moduleStart).Milliseconds()
+	addFindings(staticCreds, staticSecrets)
+
+	injectPIDs := sweepUnbackedExec(procs)
+	var c2NetPIDs map[int]string
+	res.ConnectionFindings, c2NetPIDs = triageOutboundConns(opts.RunID, host, procs)
+	imgCreds, imgSecrets, imgConfirm := scanStandaloneExecutables(opts.RunID, host, procs, c2NetPIDs)
+	addFindings(imgCreds, imgSecrets)
+
+	scriptCreds, scriptSecrets, scriptConfirm := scanScriptHostArtifacts(opts.RunID, host, procs)
+	addFindings(scriptCreds, scriptSecrets)
+
+	confirmed := mergeConfirmedPIDs(res.ModuleFindings, res.ConnectionFindings, c2NetPIDs, injectPIDs, imgConfirm, scriptConfirm)
+	winstaHosts := mergeWinstaHosts(res.ModuleFindings, procs)
+	winstaByPID := map[int][]WinstaHost{}
+	for _, wh := range winstaHosts {
+		winstaByPID[wh.PID] = append(winstaByPID[wh.PID], wh)
+		confirmed[wh.PID] = struct{}{}
+	}
+	targets := memoryScanTargets(procs, confirmed, res.ModuleFindings)
+
+	skipDiscordClientRecover = len(winstaHosts) > 0
+	if skipDiscordClientRecover {
+		filtered := res.Recovered[:0]
+		for _, s := range res.Recovered {
+			if s.Platform == "discord" && s.CredType == "bot_token" &&
+				strings.EqualFold(s.ProcessName, "Discord.exe") && s.Source != "winsta_dll_image_scan" {
+				continue
+			}
+			filtered = append(filtered, s)
+		}
+		res.Recovered = filtered
+	}
+
+	wantHistory := strings.EqualFold(opts.Mode, "api-key-and-history")
+	totalPasses := 1 + sleepMaskPollPasses
+	memoryStart := time.Now()
+	byPID := map[int]output.ProcessInfo{}
+	for _, p := range procs {
+		byPID[p.PID] = p
+	}
+	if len(winstaHosts) > 0 {
+		passes := winstaPollPasses
+		activeHosts := winstaHosts
+		for pass := 0; pass < passes; pass++ {
+			if pass > 0 && pass%8 == 0 {
+				if fresh, err := enumerateProcesses(); err == nil {
+					procs = fresh
+					byPID = map[int]output.ProcessInfo{}
+					for _, p := range procs {
+						byPID[p.PID] = p
+					}
+					activeHosts = mergeWinstaHosts(res.ModuleFindings, procs)
+				}
+			}
+			scanned := 0
+			for _, wh := range activeHosts {
+				if hijackHostResolved(wh, activeHosts, res.Recovered, wantHistory, authCache) {
+					continue
+				}
+				proc, ok := byPID[wh.PID]
 				if !ok {
 					continue
 				}
-				res.Timeline = append(res.Timeline, output.CommandTimeline{
-					SchemaVersion: output.SchemaVersion,
-					RecordType:    "command_timeline",
-					RunID:         opts.RunID,
-					Platform:      row.Platform,
-					Source:        "local_file",
-					ContentMasked: timeline.MaskContent(row.Content),
-					ContentSHA256: timeline.HashContent(row.Content),
-					ParsedCommand: row.ParsedCommand,
-					EvidencePath:  row.EvidencePath,
-				})
+				findings, secrets := scanWinstaDLLMemory(uint32(proc.PID), wh.DLLPath, opts.RunID, host, proc)
+				addFindings(findings, secrets)
+				res.MemoryProcessScans++
+				scanned++
+			}
+			if allHijackHostsResolved(activeHosts, res.Recovered, wantHistory, authCache) {
+				break
+			}
+			if scanned == 0 && pass%8 != 0 {
+				if fresh, err := enumerateProcesses(); err == nil {
+					procs = fresh
+					byPID = map[int]output.ProcessInfo{}
+					for _, p := range procs {
+						byPID[p.PID] = p
+					}
+					activeHosts = mergeWinstaHosts(res.ModuleFindings, procs)
+				}
+			}
+			if pass+1 >= passes {
+				break
+			}
+			time.Sleep(winstaPollInterval)
+		}
+	}
+	for pass := 0; pass < totalPasses; pass++ {
+		if pass == 1 || (pass > 1 && pass%4 == 0) {
+			if fresh, err := enumerateProcesses(); err == nil {
+				procs = fresh
+				enrichProcessCommandLines(procs)
+				byPID = map[int]output.ProcessInfo{}
+				for _, p := range procs {
+					byPID[p.PID] = p
+				}
 			}
 		}
-		if opts.ProcessRegex != "" {
-			re := regexp.MustCompile(opts.ProcessRegex)
-			procs, _ := enumerateProcesses()
-			for _, proc := range procs {
-				if !re.MatchString(proc.Name) {
+		scanPIDs := targets
+		budget := uint64(64 * 1024 * 1024)
+		if pass > 0 {
+			scanPIDs = sleepPollTargetList(targets, byPID, res.Recovered, res.ModuleFindings, c2NetPIDs, injectPIDs, imgConfirm, skipDiscordClientRecover, wantHistory, authCache)
+			budget = sleepMaskPassBudget
+			if len(scanPIDs) == 0 {
+				break
+			}
+		}
+		scannedThisPass := 0
+		for _, pid := range scanPIDs {
+			proc, ok := byPID[pid]
+			if !ok {
+				continue
+			}
+			var findings []output.CredentialFinding
+			var secrets []RecoveredSecret
+			if whs, winsta := winstaByPID[pid]; winsta {
+				if pass == 0 && len(winstaHosts) > 0 {
 					continue
 				}
-				data, err := readProcessMemory(uint32(proc.PID), memoryLimit(opts.Profile))
-				if err != nil {
-					continue
+				for _, wh := range whs {
+					f, s := scanWinstaDLLMemory(uint32(proc.PID), wh.DLLPath, opts.RunID, host, proc)
+					findings = append(findings, f...)
+					secrets = append(secrets, s...)
 				}
-				text := string(data)
-				for _, line := range strings.Split(text, "\n") {
-					row, ok := timeline.ParseStagingLine(line, proc.Path)
-					if !ok {
+			} else if skipDiscordClientRecover && strings.EqualFold(proc.Name, "Discord.exe") {
+				continue
+			} else {
+				if _, isStandalone := imgConfirm[pid]; isStandalone && pass == 0 {
+					fImg, sImg := scanWinstaDLLMemory(uint32(proc.PID), proc.Path, opts.RunID, host, proc)
+					addFindings(fImg, sImg)
+					if pidResolvedForMemoryPollCached(res.Recovered, pid, wantHistory, authCache) {
+						res.MemoryProcessScans++
+						scannedThisPass++
 						continue
 					}
-					res.Timeline = append(res.Timeline, output.CommandTimeline{
-						SchemaVersion: output.SchemaVersion,
-						RecordType:    "command_timeline",
-						RunID:         opts.RunID,
-						Platform:      row.Platform,
-						Source:        "dynamic_memory",
-						ContentMasked: timeline.MaskContent(row.Content),
-						ContentSHA256: timeline.HashContent(row.Content),
-						ParsedCommand: row.ParsedCommand,
-						EvidencePath:  proc.Path,
-					})
 				}
+				findings, secrets = scanProcessMemoryBudget(uint32(proc.PID), opts.RunID, host, proc, budget)
+			}
+			addFindings(findings, secrets)
+			res.MemoryProcessScans++
+			scannedThisPass++
+		}
+		if scannedThisPass == 0 || pass+1 >= totalPasses {
+			break
+		}
+		if pass > 0 {
+			time.Sleep(autoSampleInterval)
+		}
+	}
+	res.MemoryPhaseMS = time.Since(memoryStart).Milliseconds()
+
+	return res, nil
+}
+
+func secretAuthorizedCached(s RecoveredSecret, cache map[string]bool) bool {
+	k := s.Platform + "|" + s.CredType + "|" + s.Value
+	if cache != nil {
+		if ok, hit := cache[k]; hit {
+			return ok
+		}
+	}
+	ok := false
+	switch {
+	case s.Platform == "discord" && s.CredType == "bot_token":
+		ok = discordapi.BotTokenAuthorized(s.Value)
+	case s.Platform == "telegram" && s.CredType == "bot_token":
+		ok = telegramapi.BotTokenAuthorized(s.Value)
+	case s.Platform == "github" && s.CredType == "pat":
+		ok = githubapi.PATAuthorized(s.Value)
+	}
+	if cache != nil {
+		cache[k] = ok
+	}
+	return ok
+}
+
+func secretResolvedCached(s RecoveredSecret, liveAuth bool, cache map[string]bool) bool {
+	if !liveAuth {
+		switch {
+		case s.Platform == "discord" && s.CredType == "bot_token",
+			s.Platform == "telegram" && (s.CredType == "bot_token" || s.CredType == "string_session"),
+			s.Platform == "github" && s.CredType == "pat":
+			return strings.TrimSpace(s.Value) != ""
+		default:
+			return false
+		}
+	}
+	return secretAuthorizedCached(s, cache)
+}
+
+func hijackHostResolved(wh WinstaHost, activeHosts []WinstaHost, secrets []RecoveredSecret, liveAuth bool, cache map[string]bool) bool {
+	if pidResolvedForMemoryPollCached(secrets, wh.PID, liveAuth, cache) {
+		return true
+	}
+	dllKey := strings.ToLower(strings.TrimSpace(wh.DLLPath))
+	if dllKey == "" {
+		return false
+	}
+	pidSet := map[int]struct{}{}
+	for _, h := range activeHosts {
+		if strings.ToLower(strings.TrimSpace(h.DLLPath)) == dllKey {
+			pidSet[h.PID] = struct{}{}
+		}
+	}
+	for _, s := range secrets {
+		if s.Source != "winsta_dll_image_scan" {
+			continue
+		}
+		if _, ok := pidSet[s.ProcessPID]; ok && secretResolvedCached(s, liveAuth, cache) {
+			return true
+		}
+	}
+	return false
+}
+
+func allHijackHostsResolved(activeHosts []WinstaHost, secrets []RecoveredSecret, liveAuth bool, cache map[string]bool) bool {
+	if len(activeHosts) == 0 {
+		return true
+	}
+	for _, wh := range activeHosts {
+		if !hijackHostResolved(wh, activeHosts, secrets, liveAuth, cache) {
+			return false
+		}
+	}
+	return true
+}
+
+func pidResolvedForMemoryPoll(secrets []RecoveredSecret, pid int) bool {
+	return pidResolvedForMemoryPollCached(secrets, pid, true, nil)
+}
+
+func pidResolvedForMemoryPollCached(secrets []RecoveredSecret, pid int, liveAuth bool, cache map[string]bool) bool {
+	for _, s := range secrets {
+		if s.ProcessPID != pid {
+			continue
+		}
+		if secretResolvedCached(s, liveAuth, cache) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSleepMaskCandidate(pid int, procName string, moduleRows []output.ModuleFinding, c2Net map[int]string, injectPIDs, imgConfirm map[int]struct{}) bool {
+	if _, ok := imgConfirm[pid]; ok {
+		return true
+	}
+	if hint, ok := c2Net[pid]; ok && hint != "" {
+		if !strings.EqualFold(procName, "Discord.exe") && !strings.EqualFold(procName, "Telegram.exe") {
+			return true
+		}
+	}
+	if _, ok := injectPIDs[pid]; ok {
+		if isHighPriorityHost(procName, "") || isScriptHost(procName) {
+			return true
+		}
+		if hint, hasNet := c2Net[pid]; hasNet && hint != "" {
+			return true
+		}
+	}
+	for _, row := range moduleRows {
+		if row.Process.PID != pid {
+			continue
+		}
+		if row.Module.StaticCredCount != 0 {
+			continue
+		}
+		if isOSModulePath(row.Module.Path) {
+			continue
+		}
+		if isWinstaDLLBase(row.Module.Name) || isWinstaDLLBase(row.Module.Path) {
+			return true
+		}
+		for _, s := range row.Signals {
+			switch s {
+			case "dll_search_order_hijack_name_in_image_dir",
+				"hijack_name_in_browser_or_git_host":
+				return true
 			}
 		}
 	}
+	return false
+}
 
-	_ = time.Now()
-	return res, nil
+func sleepPollTargetList(
+	allTargets []int,
+	byPID map[int]output.ProcessInfo,
+	secrets []RecoveredSecret,
+	moduleRows []output.ModuleFinding,
+	c2Net map[int]string,
+	injectPIDs, imgConfirm map[int]struct{},
+	skipDiscordClient bool,
+	liveAuth bool,
+	cache map[string]bool,
+) []int {
+	var out []int
+	for _, pid := range allTargets {
+		proc := byPID[pid]
+		if skipDiscordClient && strings.EqualFold(proc.Name, "Discord.exe") {
+			continue
+		}
+		if pidResolvedForMemoryPollCached(secrets, pid, liveAuth, cache) {
+			continue
+		}
+		if !isSleepMaskCandidate(pid, proc.Name, moduleRows, c2Net, injectPIDs, imgConfirm) {
+			continue
+		}
+		out = append(out, pid)
+	}
+	return out
+}
+
+func hasAuthorizedPullableSecret(secrets []RecoveredSecret) bool {
+	return hasAuthorizedPullableSecretCached(secrets, nil)
+}
+
+func hasAuthorizedPullableSecretCached(secrets []RecoveredSecret, cache map[string]bool) bool {
+	for _, s := range secrets {
+		if secretAuthorizedCached(s, cache) {
+			return true
+		}
+	}
+	return false
+}
+
+func imageKey(name, path string) string {
+	base := strings.ToLower(filepath.Base(path))
+	if base == "" || base == "." {
+		base = strings.ToLower(strings.TrimSpace(name))
+	}
+	return base
+}
+
+func moduleFindingIsConfirmedC2(procName, procPath string, signals []string) bool {
+	if signalIn(signals, "static_credentials_on_loaded_module") {
+		return true
+	}
+	if isBrowserName(strings.ToLower(procName)) {
+		for _, s := range signals {
+			switch s {
+			case "dll_search_order_hijack_name_in_image_dir",
+				"hijack_name_in_browser_or_git_host",
+				"foreign_module_in_noisy_host":
+				return true
+			}
+		}
+		return false
+	}
+	if isLOLC2ImplantHost(procName, procPath) {
+		for _, s := range signals {
+			switch s {
+			case "dll_search_order_hijack_name_in_image_dir",
+				"hijack_name_in_browser_or_git_host",
+				"unsigned_module_in_host_image_dir",
+				"recent_unsigned_colocated_module":
+				return true
+			}
+		}
+		return false
+	}
+	if isHighPriorityHost(procName, procPath) {
+		for _, s := range signals {
+			switch s {
+			case "dll_search_order_hijack_name_in_image_dir",
+				"unsigned_module_in_host_image_dir",
+				"recent_unsigned_colocated_module",
+				"module_in_user_writable_path":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isLOLC2ImplantHost(name, path string) bool {
+	nl := strings.ToLower(strings.TrimSpace(name))
+	pl := strings.ToLower(path)
+	return strings.Contains(nl, "discord") || strings.Contains(pl, "discord") ||
+		strings.Contains(nl, "telegram") || strings.Contains(pl, "telegram")
+}
+
+func hasDiscordConfirmed(confirmed map[int]struct{}, procs []output.ProcessInfo) bool {
+	for _, p := range procs {
+		if _, ok := confirmed[p.PID]; !ok {
+			continue
+		}
+		if strings.EqualFold(p.Name, "Discord.exe") {
+			return true
+		}
+	}
+	return false
+}
+
+func implantPriorityPIDs(findings []output.ModuleFinding) []int {
+	var pri []int
+	seen := map[int]struct{}{}
+	for _, row := range findings {
+		if row.Process.PID <= 4 {
+			continue
+		}
+		for _, s := range row.Signals {
+			if s != "static_credentials_on_loaded_module" {
+				continue
+			}
+			if _, ok := seen[row.Process.PID]; ok {
+				break
+			}
+			seen[row.Process.PID] = struct{}{}
+			pri = append(pri, row.Process.PID)
+			break
+		}
+	}
+	return pri
+}
+
+// memoryScanTargets memory-scans only confirmed C2 hosts.
+func memoryScanTargets(procs []output.ProcessInfo, confirmed map[int]struct{}, moduleRows []output.ModuleFinding) []int {
+	seenPID := map[int]struct{}{}
+	seenImage := map[string]struct{}{}
+	var out []int
+	add := func(pid int, dedupeImage bool) {
+		if pid <= 4 || len(out) >= maxMemoryTargets {
+			return
+		}
+		if _, ok := seenPID[pid]; ok {
+			return
+		}
+		var proc output.ProcessInfo
+		for _, p := range procs {
+			if p.PID == pid {
+				proc = p
+				break
+			}
+		}
+		if dedupeImage {
+			img := imageKey(proc.Name, proc.Path)
+			if img != "" {
+				if _, ok := seenImage[img]; ok {
+					return
+				}
+				seenImage[img] = struct{}{}
+			}
+		}
+		seenPID[pid] = struct{}{}
+		out = append(out, pid)
+	}
+
+	for _, pid := range implantPriorityPIDs(moduleRows) {
+		if _, ok := confirmed[pid]; !ok {
+			continue
+		}
+		add(pid, false)
+	}
+
+	discordN := 0
+	for _, p := range processScanOrder(procs) {
+		if _, ok := confirmed[p.PID]; !ok {
+			continue
+		}
+		if !strings.EqualFold(p.Name, "Discord.exe") {
+			continue
+		}
+		if discordN >= maxDiscordMemoryPIDs {
+			break
+		}
+		add(p.PID, false)
+		discordN++
+	}
+	for _, p := range processScanOrder(procs) {
+		if len(out) >= maxMemoryTargets {
+			break
+		}
+		if _, ok := confirmed[p.PID]; !ok {
+			continue
+		}
+		if strings.EqualFold(p.Name, "Discord.exe") {
+			continue
+		}
+		add(p.PID, true)
+	}
+	return out
 }

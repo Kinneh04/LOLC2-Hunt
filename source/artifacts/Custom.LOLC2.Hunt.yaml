@@ -1,186 +1,57 @@
 name: Custom.LOLC2.Hunt
 description: |
-  LOLC2-Hunt endpoint scanner for living-off-the-trusted-service C2 (Telegram,
-  Discord, GitHub) on Windows.
+  Automatic LOLC2 hunt (minimal options) for Discord, Telegram, and GitHub C2 on Windows.
+  APIKeyOnly — recover Discord/Telegram/GitHub API keys (NDJSON credential rows).
+  PullDataWithAPIKey — recover keys, pull C2 command history, and upload collected
+  attachments/files/images directly to Velociraptor.
 
-  Velociraptor ships lolc2-hunt.exe as the managed tool `LOLC2HuntWindows`, runs
-  it with an argument array (no shell), and turns its NDJSON output into typed
-  rows. Every row has a `RecordType`:
-
-  * `credential_finding` - masked credential and the process/file that holds it
-  * `module_finding`     - loaded-module placement/signature signals (DLL sideload hints)
-  * `command_timeline`   - operator commands recovered locally (no API calls)
-  * `run_summary`        - counts, partial failures
-  * `process_exit`       - exe exit code and stderr (always present)
-  * `error`              - the tool could not be fetched or started
-
-  Raw tokens are never emitted: only a masked value and a SHA-256 digest.
-  Setup: import this artifact, then provide lolc2-hunt.exe as tool
-  LOLC2HuntWindows. If tool delivery fails, use Custom.LOLC2.Hunt.Local.
-  The client must allow EXECVE.
-
+  Setup: import this artifact, then upload release/lolc2-hunt.exe in Tool Setup
+  (tool name LOLC2HuntWindows). The client must allow EXECVE.
 author: Team Pan Pan - Singapore Institute of Technology
 type: CLIENT
-
 precondition: SELECT OS FROM info() WHERE OS = "windows"
-
 required_permissions:
   - EXECVE
-
+resources:
+  timeout: 3600
 parameters:
   - name: HuntMode
-    description: credentials-and-timeline also recovers operator commands from implant memory/staging files (needs ProcessRegex for memory).
-    default: credentials-only
+    default: APIKeyOnly
     type: choices
     choices:
-      - credentials-only
-      - credentials-and-timeline
-  - name: Profile
-    description: Memory read budget per process - quick 4MB, standard 16MB, deep 64MB.
-    default: standard
-    type: choices
-    choices:
-      - quick
-      - standard
-      - deep
-  - name: ProcessRegex
-    description: Only scan processes whose name/path matches. EMPTY scans every process (noise hosts such as browsers and Discord are skipped).
-    default: ""
-  - name: MemorySampleSec
-    description: Seconds of repeated memory passes (for credentials that exist only briefly, e.g. sleep-masked implants). 1 = a single pass. Long values with an empty ProcessRegex are very slow.
-    default: "1"
-    type: int
-  - name: IncludeBrowserHosts
-    description: Also scan Discord client and browser processes (noisy).
-    default: N
-    type: bool
-  - name: ModuleScan
-    description: Loaded-module placement/signature heuristics (DLL sideload hints).
-    default: Y
-    type: bool
-  - name: ScanPathOnly
-    description: Skip live process/memory scanning; only static-scan ScanPaths.
-    default: N
-    type: bool
-  - name: ScanPaths
-    description: Files to static-scan, comma separated.
-    default: ""
-  - name: RunID
-    description: Correlation id. Empty generates one.
-    default: ""
-
+      - APIKeyOnly
+      - PullDataWithAPIKey
 tools:
   - name: LOLC2HuntWindows
     serve_locally: true
-
+    expected_hash: 11da66eac4e2d1cccd3636f7096d259d18bf7826fc280ccfa30cadf397d7ef42
 sources:
-  - name: Hunt
+  - name: NDJSON
     query: |
-      LET Bool(x) = format(format="%v", args=x) =~ "^(?i:y|yes|true|1)$"
-      LET Opt(on, v) = if(condition=on, then=v, else=[])
-
-      LET Run_ID <= if(condition=RunID, then=RunID, else=uuid())
-
-      LET Bin <= SELECT OSPath
+      LET mode <= if(condition=HuntMode=~"PullDataWithAPIKey",
+        then="api-key-and-history", else="api-key-only")
+      LET tool <= SELECT OSPath
         FROM Artifact.Generic.Utils.FetchBinary(ToolName="LOLC2HuntWindows")
-
-      // One --scan-path per comma separated entry.
-      LET PathArgs <= SELECT * FROM foreach(
-        row=split(string=ScanPaths, sep=","),
-        query={ SELECT * FROM chain(
-          a={ SELECT "--scan-path" AS A FROM scope() },
-          b={ SELECT _value AS A FROM scope() }) })
-
-      // The exe's own parser: a flag takes the next argument as its value unless that starts
-      // with "--", so optional flags are added only when set (never as empty strings).
-      LET Argv <= (Bin[0].OSPath, "hunt",
-          "--mode", HuntMode,
-          "--format", "ndjson",
-          "--run-id", Run_ID,
-          "--profile", Profile,
-          "--memory-sample-sec", format(format="%v", args=MemorySampleSec))
-        + Opt(on=ProcessRegex, v=("--process-regex", ProcessRegex))
-        + Opt(on=Bool(x=IncludeBrowserHosts), v=("--memory-include-browser-hosts",))
-        + Opt(on=NOT Bool(x=ModuleScan), v=("--no-module-scan",))
-        + Opt(on=Bool(x=ScanPathOnly), v=("--scan-path-only",))
-        + PathArgs.A
-
-      // Materialised once: re-using a lazy LET would run the scanner again.
-      LET Run <= if(condition=Bin[0].OSPath,
-        then={ SELECT * FROM execve(argv=Argv, length=50000000) },
-        else=Bin)
-
-      LET Json <= SELECT * FROM foreach(row=Run, query={
-        SELECT * FROM foreach(row=split(string=Stdout, sep="\n"), query={
-          SELECT parse_json(data=_value) AS J
-          FROM scope() WHERE _value =~ '^\s*\{'
-        })
-      })
-
-      SELECT * FROM chain(
-        findings={
-          SELECT J.record_type AS RecordType,
-                 J.host AS Host,
-                 J.run_id AS RunID,
-                 J.credential.platform AS Platform,
-                 J.credential.cred_type AS CredType,
-                 J.credential.state AS CredState,
-                 J.credential.masked_value AS MaskedValue,
-                 J.credential.sha256 AS TokenSHA256,
-                 J.process.pid AS PID,
-                 J.process.name AS ProcessName,
-                 J.process.path AS ProcessPath,
-                 J.signals AS Signals,
-                 J.credential.related_context AS RelatedContext
-          FROM Json WHERE J.record_type = "credential_finding"
-        },
-        modules={
-          SELECT J.record_type AS RecordType,
-                 J.host AS Host,
-                 J.run_id AS RunID,
-                 J.process.pid AS PID,
-                 J.process.name AS ProcessName,
-                 J.module.path AS ModulePath,
-                 J.module.signed AS ModuleSigned,
-                 J.module.signer_status AS ModuleSigner,
-                 J.module.modified_utc AS ModuleModified,
-                 J.signals AS Signals
-          FROM Json WHERE J.record_type = "module_finding"
-        },
-        timeline={
-          SELECT J.record_type AS RecordType,
-                 J.run_id AS RunID,
-                 J.platform AS Platform,
-                 J.timestamp_utc AS Timestamp,
-                 J.direction AS Direction,
-                 J.parsed_command AS ParsedCommand,
-                 J.content_masked AS ContentMasked,
-                 J.content_sha256 AS ContentSHA256,
-                 J.source AS Source,
-                 J.evidence_path AS EvidencePath
-          FROM Json WHERE J.record_type = "command_timeline"
-        },
-        summary={
-          SELECT J.record_type AS RecordType,
-                 J.run_id AS RunID,
-                 J.profile AS Profile,
-                 J.processes_scanned AS ProcessesScanned,
-                 J.findings_count AS Findings,
-                 J.module_findings_count AS ModuleFindings,
-                 J.timeline_count AS TimelineRows,
-                 J.partial_failure AS PartialFailure,
-                 J.errors AS Errors,
-                 J.duration_ms AS DurationMs
-          FROM Json WHERE J.record_type = "run_summary"
-        },
-        exit={
-          SELECT "process_exit" AS RecordType,
-                 ReturnCode,
-                 join(array=Run.Stderr, sep="") AS Stderr
-          FROM Run WHERE Complete
-        },
-        error={
-          SELECT "error" AS RecordType,
-                 "LOLC2HuntWindows tool not available: provide it in Tool Setup, or use Custom.LOLC2.Hunt.Local" AS Error
-          FROM scope() WHERE NOT Bin[0].OSPath
-        })
+      LET hunt_out <= SELECT Stdout, Stderr, ReturnCode FROM execve(
+        argv=[tool[0].OSPath, "--mode", mode],
+        length=50000000)
+      LET stdout <= if(condition=len(list=hunt_out) > 0,
+        then=hunt_out[0].Stdout, else="")
+      LET raw_lines <= split(sep="\n", string=stdout)
+      LET rc <= if(condition=len(list=hunt_out) > 0, then=hunt_out[0].ReturnCode, else=-1)
+      LET err <= if(condition=len(list=hunt_out) > 0, then=hunt_out[0].Stderr, else="")
+      SELECT
+        parse_json(data=_value) AS Record,
+        parse_json(data=_value).record_type AS record_type,
+        parse_json(data=_value).credential AS credential,
+        parse_json(data=_value).run_id AS hunt_run_id,
+        if(condition=parse_json(data=_value).artifact_files,
+          then=(SELECT upload(file=abs_path, name=rel_path) AS File
+                FROM foreach(row=parse_json(data=_value).artifact_files)),
+          else=NULL) AS UploadedFiles,
+        HuntMode AS HuntMode,
+        mode AS hunt_cli_mode,
+        rc AS ReturnCode,
+        err AS Stderr
+      FROM foreach(row=raw_lines)
+      WHERE _value =~ "^\\{"
