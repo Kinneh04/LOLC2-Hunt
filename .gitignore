@@ -1,0 +1,8 @@
+# Compiled binaries and build outputs (published via GitHub Releases)
+*.exe
+*.dll
+dist/
+
+# Local hunt outputs / temporary artifacts
+*.ndjson
+*.env
