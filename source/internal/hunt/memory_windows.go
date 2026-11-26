@@ -159,6 +159,7 @@ func scanProcessMemoryBudget(pid uint32, runID, host string, proc output.Process
 	var prevEnd uintptr
 	budget := uintptr(totalBudget)
 	perReg := uintptr(perRegion)
+	chunkBuf := make([]byte, perReg)
 	for _, r := range ordered {
 		if scanned >= budget {
 			break
@@ -166,76 +167,78 @@ func scanProcessMemoryBudget(pid uint32, runID, host string, proc output.Process
 		if r.base != prevEnd {
 			carry = nil
 		}
-		regionSize := r.size
-		if regionSize > perReg {
-			regionSize = perReg
-		}
-		if scanned+regionSize > budget {
-			regionSize = budget - scanned
-		}
-		chunk := make([]byte, regionSize)
-		var read uintptr
-		_ = windows.ReadProcessMemory(h, r.base, &chunk[0], regionSize, &read)
-		if read == 0 {
-			carry = nil
-			prevEnd = 0
-			continue
-		}
-		scanned += read
-		prevEnd = r.base + read
-		buf := chunk[:read]
-		if len(carry) > 0 {
-			buf = append(append([]byte{}, carry...), buf...)
-		}
-		if len(buf) > 256 {
-			carry = append([]byte{}, buf[len(buf)-256:]...)
-		} else {
-			carry = append([]byte{}, buf...)
-		}
-		rows, secrets, _ := FindingsFromBytes(runID, host, src, buf)
-		for _, row := range rows {
-			key := fmt.Sprintf("%d|%s", proc.PID, row.Credential.SHA256)
-			if _, ok := seen[key]; ok {
-				continue
+		for regOff := uintptr(0); regOff < r.size && scanned < budget; {
+			chunkSize := r.size - regOff
+			if chunkSize > perReg {
+				chunkSize = perReg
 			}
-			seen[key] = struct{}{}
-			findings = append(findings, row)
-		}
-		for _, s := range secrets {
-			key := s.Platform + "|" + s.CredType + "|" + s.Value
-			if _, ok := secretSeen[key]; ok {
-				continue
+			if scanned+chunkSize > budget {
+				chunkSize = budget - scanned
 			}
-			secretSeen[key] = struct{}{}
-			recovered = append(recovered, s)
-		}
-		if r.imageRW || r.privateExec {
-			for _, m := range detect.ScanSleepMaskXOR(buf) {
-				sha := detect.SHA256Hex(m.Value)
-				key := fmt.Sprintf("%d|%s", proc.PID, sha)
-				if _, ok := seen[key]; !ok {
-					seen[key] = struct{}{}
-					findings = append(findings, output.CredentialFinding{
-						SchemaVersion: output.SchemaVersion,
-						RecordType:    "credential_finding",
-						RunID:         runID,
-						Host:          host,
-						Process:       proc,
-						Credential: output.Credential{
-							Platform:    m.Platform,
-							CredType:    m.CredType,
-							State:       "dynamic_memory",
-							MaskedValue: m.Value,
-							SHA256:      sha,
-						},
-						Signals: appendContextSignals(src.Signal, proc.Name, m.Platform),
-					})
+			var read uintptr
+			_ = windows.ReadProcessMemory(h, r.base+regOff, &chunkBuf[0], chunkSize, &read)
+			if read == 0 {
+				carry = nil
+				prevEnd = 0
+				break
+			}
+			regOff += read
+			scanned += read
+			prevEnd = r.base + regOff
+			buf := chunkBuf[:read]
+			if len(carry) > 0 {
+				buf = append(append([]byte{}, carry...), buf...)
+			}
+			if len(buf) > 256 {
+				carry = append([]byte{}, buf[len(buf)-256:]...)
+			} else {
+				carry = append([]byte{}, buf...)
+			}
+			rows, secrets, _ := FindingsFromBytes(runID, host, src, buf)
+			for _, row := range rows {
+				key := fmt.Sprintf("%d|%s", proc.PID, row.Credential.SHA256)
+				if _, ok := seen[key]; ok {
+					continue
 				}
-				if sec := maybeRecoverSecret(m.Platform, m.CredType, m.Value, m.RelatedContext, proc.Name, proc.PID, "memory_scan"); sec != nil {
-					sk := sec.Platform + "|" + sec.CredType + "|" + sec.Value
-					if _, ok := secretSeen[sk]; !ok {
-						secretSeen[sk] = struct{}{}
-						recovered = append(recovered, *sec)
+				seen[key] = struct{}{}
+				findings = append(findings, row)
+			}
+			for _, s := range secrets {
+				key := s.Platform + "|" + s.CredType + "|" + s.Value
+				if _, ok := secretSeen[key]; ok {
+					continue
+				}
+				secretSeen[key] = struct{}{}
+				recovered = append(recovered, s)
+			}
+			if r.imageRW || r.privateExec {
+				for _, m := range detect.ScanSleepMaskXOR(buf) {
+					sha := detect.SHA256Hex(m.Value)
+					key := fmt.Sprintf("%d|%s", proc.PID, sha)
+					if _, ok := seen[key]; !ok {
+						seen[key] = struct{}{}
+						findings = append(findings, output.CredentialFinding{
+							SchemaVersion: output.SchemaVersion,
+							RecordType:    "credential_finding",
+							RunID:         runID,
+							Host:          host,
+							Process:       proc,
+							Credential: output.Credential{
+								Platform:    m.Platform,
+								CredType:    m.CredType,
+								State:       "dynamic_memory",
+								MaskedValue: m.Value,
+								SHA256:      sha,
+							},
+							Signals: appendContextSignals(src.Signal, proc.Name, m.Platform),
+						})
+					}
+					if sec := maybeRecoverSecret(m.Platform, m.CredType, m.Value, m.RelatedContext, proc.Name, proc.PID, "memory_scan"); sec != nil {
+						sk := sec.Platform + "|" + sec.CredType + "|" + sec.Value
+						if _, ok := secretSeen[sk]; !ok {
+							secretSeen[sk] = struct{}{}
+							recovered = append(recovered, *sec)
+						}
 					}
 				}
 			}

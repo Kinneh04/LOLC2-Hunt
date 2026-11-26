@@ -162,7 +162,7 @@ func Run(opts Options) (Result, error) {
 		winstaByPID[wh.PID] = append(winstaByPID[wh.PID], wh)
 		confirmed[wh.PID] = struct{}{}
 	}
-	targets := memoryScanTargets(procs, confirmed, res.ModuleFindings)
+	targets := memoryScanTargets(procs, confirmed, res.ModuleFindings, c2NetPIDs)
 
 	skipDiscordClientRecover = len(winstaHosts) > 0
 	if skipDiscordClientRecover {
@@ -280,7 +280,11 @@ func Run(opts Options) (Result, error) {
 						continue
 					}
 				}
-				findings, secrets = scanProcessMemoryBudget(uint32(proc.PID), opts.RunID, host, proc, budget)
+				procBudget := budget
+				if pass == 0 && isScriptHost(proc.Name) && c2NetPIDs[pid] != "" {
+					procBudget = 128 * 1024 * 1024
+				}
+				findings, secrets = scanProcessMemoryBudget(uint32(proc.PID), opts.RunID, host, proc, procBudget)
 			}
 			addFindings(findings, secrets)
 			res.MemoryProcessScans++
@@ -560,7 +564,7 @@ func implantPriorityPIDs(findings []output.ModuleFinding) []int {
 }
 
 // memoryScanTargets memory-scans only confirmed C2 hosts.
-func memoryScanTargets(procs []output.ProcessInfo, confirmed map[int]struct{}, moduleRows []output.ModuleFinding) []int {
+func memoryScanTargets(procs []output.ProcessInfo, confirmed map[int]struct{}, moduleRows []output.ModuleFinding, c2NetPIDs map[int]string) []int {
 	seenPID := map[int]struct{}{}
 	seenImage := map[string]struct{}{}
 	var out []int
@@ -598,8 +602,25 @@ func memoryScanTargets(procs []output.ProcessInfo, confirmed map[int]struct{}, m
 		add(pid, false)
 	}
 
+	ordered := processScanOrder(procs)
+	for _, p := range ordered {
+		if len(out) >= maxMemoryTargets {
+			break
+		}
+		if _, ok := confirmed[p.PID]; !ok {
+			continue
+		}
+		if strings.EqualFold(p.Name, "Discord.exe") {
+			continue
+		}
+		if c2NetPIDs[p.PID] == "" {
+			continue
+		}
+		add(p.PID, false)
+	}
+
 	discordN := 0
-	for _, p := range processScanOrder(procs) {
+	for _, p := range ordered {
 		if _, ok := confirmed[p.PID]; !ok {
 			continue
 		}
@@ -612,7 +633,7 @@ func memoryScanTargets(procs []output.ProcessInfo, confirmed map[int]struct{}, m
 		add(p.PID, false)
 		discordN++
 	}
-	for _, p := range processScanOrder(procs) {
+	for _, p := range ordered {
 		if len(out) >= maxMemoryTargets {
 			break
 		}
