@@ -189,8 +189,9 @@ func scanProcessMemoryBudget(pid uint32, runID, host string, proc output.Process
 			if len(carry) > 0 {
 				buf = append(append([]byte{}, carry...), buf...)
 			}
-			if len(buf) > 256 {
-				carry = append([]byte{}, buf[len(buf)-256:]...)
+			const chunkCarryBytes = 1024
+			if len(buf) > chunkCarryBytes {
+				carry = append([]byte{}, buf[len(buf)-chunkCarryBytes:]...)
 			} else {
 				carry = append([]byte{}, buf...)
 			}
