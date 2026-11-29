@@ -1,12 +1,12 @@
 name: Custom.LOLC2.Hunt
 description: |
   Automatic LOLC2 hunt (minimal options) for Discord, Telegram, and GitHub C2 on Windows.
-  APIKeyOnly — recover Discord/Telegram/GitHub API keys (NDJSON credential rows).
-  PullDataWithAPIKey — recover keys, pull C2 command history, and upload collected
+  APIKeyOnly: recover Discord/Telegram/GitHub API keys (NDJSON credential rows).
+  PullDataWithAPIKey: recover keys, pull C2 command history, and upload collected
   attachments/files/images directly to Velociraptor.
 
-  Setup: import this artifact, then upload release/lolc2-hunt.exe in Tool Setup
-  (tool name LOLC2HuntWindows). The client must allow EXECVE.
+  Setup: import this artifact, then upload lolc2-hunt.exe from the matching GitHub
+  Release in Tool Setup (tool name LOLC2HuntWindows). The client must allow EXECVE.
 author: Team Pan Pan - Singapore Institute of Technology
 type: CLIENT
 precondition: SELECT OS FROM info() WHERE OS = "windows"
